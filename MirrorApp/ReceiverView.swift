@@ -61,6 +61,12 @@ struct ReceiverView: View {
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                        if manager.isListening && manager.isAudioEnabled && !manager.extensionAudioDebugText.isEmpty && Int(manager.audioPacketsPerSec.rounded()) == 0 {
+                            Text("Ext Audio: \(manager.extensionAudioDebugText)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -327,6 +333,7 @@ struct FullScreenVideoReceiverView: View {
             Text(value)
                 .font(.footnote.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.white)
+                .lineLimit(1)
         }
     }
 }

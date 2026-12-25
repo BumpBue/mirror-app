@@ -23,6 +23,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var latestObservedAudioConfig: MirrorAudioConfig?
     private var connectionGeneration: UInt64 = 0
 
+    // Live Extension Audio Diagnostics (reported once/sec via AUD_DBG ping)
+    private var audioAppCallbacks: UInt64 = 0
+    private var audioExtractErrors: UInt64 = 0
+    private var lastAudioErrorStatus: OSStatus = 0
+    private var audioPacketsSent: UInt64 = 0
+    private var lastAudioFormatSummary: String = "-"
+
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var connectionAttemptStartNs: UInt64 = 0
@@ -30,7 +37,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var reconnectTimer: DispatchSourceTimer?
     private var heartbeatTimer: DispatchSourceTimer?
     private var parser = MirrorPacketParser()
-    private var heartbeatSequence = 0
     private var isActive = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
@@ -41,6 +47,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         inFlightVideoPackets = 0
         inFlightAudioPackets = 0
         isConnectionReady = false
+        audioAppCallbacks = 0
+        audioExtractErrors = 0
+        lastAudioErrorStatus = 0
+        audioPacketsSent = 0
+        lastAudioFormatSummary = "-"
         stateLock.unlock()
 
         videoEncoder.onEncodedWireData = { [weak self] wireData in
@@ -163,37 +174,61 @@ final class SampleHandler: RPBroadcastSampleHandler {
         stateLock.unlock()
     }
 
-    // MARK: - ReplayKit App Audio Extraction -> Canonical Interleaved Int16 LE Stereo
+    // MARK: - ReplayKit .audioApp Extraction -> Canonical Interleaved Int16 LE Stereo
 
     private func handleAudioAppSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer)
+        let asbdPtr = formatDesc.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0) }
+
+        var detectedSummary: String?
+        if let asbd = asbdPtr?.pointee {
+            detectedSummary = String(
+                format: "%d/%d/%d/0x%X",
+                Int(asbd.mSampleRate.rounded()),
+                asbd.mChannelsPerFrame,
+                asbd.mBitsPerChannel,
+                asbd.mFormatFlags
+            )
+        }
+
+        // Increment callback count at the very top BEFORE checking isAudioEnabled.
         stateLock.lock()
+        audioAppCallbacks &+= 1
+        if let detectedSummary {
+            lastAudioFormatSummary = detectedSummary
+        }
         let ready = isConnectionReady
         let audioEnabled = isAudioEnabled
         let audioInFlight = inFlightAudioPackets
         stateLock.unlock()
 
-        // Zero CPU/RAM/network overhead when disabled or disconnected; strict <4 packet backpressure.
         guard ready, audioEnabled, audioInFlight < Self.maxInFlightAudioPackets else {
             return
         }
 
-        guard CMSampleBufferDataIsReady(sampleBuffer),
-              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+        guard CMSampleBufferDataIsReady(sampleBuffer) else {
+            recordAudioExtractionError(-12730)
             return
         }
 
-        let asbd = asbdPtr.pointee
+        guard let asbd = asbdPtr?.pointee else {
+            recordAudioExtractionError(-12731)
+            return
+        }
+
         guard asbd.mFormatID == kAudioFormatLinearPCM,
               asbd.mSampleRate >= 8_000,
               asbd.mSampleRate <= 192_000,
               asbd.mChannelsPerFrame >= 1,
-              (asbd.mBitsPerChannel == 16 || asbd.mBitsPerChannel == 32) else {
+              (asbd.mBitsPerChannel == 16 || asbd.mBitsPerChannel == 24 || asbd.mBitsPerChannel == 32) else {
+            recordAudioExtractionError(-12732)
             return
         }
 
         let totalSamplesInBuffer = CMSampleBufferGetNumSamples(sampleBuffer)
-        guard totalSamplesInBuffer > 0 else { return }
+        guard totalSamplesInBuffer > 0 else {
+            return
+        }
 
         let ptsTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsUs: Int64
@@ -210,194 +245,85 @@ final class SampleHandler: RPBroadcastSampleHandler {
             bitsPerChannel: Self.canonicalBitsPerChannel
         )
 
-        // Stack-allocate variable-length AudioBufferList storage (supports up to 8 planar buffers).
-        let maxBuffers = 8
-        let ablByteCapacity = MemoryLayout<AudioBufferList>.size + (maxBuffers - 1) * MemoryLayout<AudioBuffer>.stride
+        // Attempt 1: Two-step CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer with flags = 0.
+        var extractedPCM = extractCanonicalStereoPCMFromAudioBufferList(
+            sampleBuffer: sampleBuffer,
+            asbd: asbd,
+            totalSamples: totalSamplesInBuffer
+        )
 
-        var wirePacket: Data?
-        var reservedGeneration: UInt64?
-
-        withUnsafeTemporaryAllocation(byteCount: ablByteCapacity, alignment: MemoryLayout<AudioBufferList>.alignment) { rawABL in
-            guard let ablPtr = rawABL.baseAddress?.assumingMemoryBound(to: AudioBufferList.self) else {
-                return
-            }
-
-            var retainedBlockBuffer: CMBlockBuffer?
-            let ablStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-                sampleBuffer,
-                bufferListSizeNeededOut: nil,
-                bufferListOut: ablPtr,
-                bufferListSize: ablByteCapacity,
-                blockBufferAllocator: kCFAllocatorDefault,
-                blockBufferMemoryAllocator: kCFAllocatorDefault,
-                flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
-                blockBufferOut: &retainedBlockBuffer
+        // Attempt 2 (Fallback): Raw CMBlockBufferCopyDataBytes if AudioBufferList query/fetch failed.
+        if extractedPCM.pcmBytes == nil {
+            let fallbackPCM = extractCanonicalStereoPCMFromBlockBuffer(
+                sampleBuffer: sampleBuffer,
+                asbd: asbd,
+                totalSamples: totalSamplesInBuffer
             )
-
-            guard ablStatus == noErr, retainedBlockBuffer != nil else {
-                return
-            }
-
-            withExtendedLifetime(retainedBlockBuffer) {
-                let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
-                guard !abl.isEmpty, let firstData = abl[0].mData else { return }
-
-                let flags = asbd.mFormatFlags
-                let isFloat = (flags & kAudioFormatFlagIsFloat) != 0
-                let isBigEndian = (flags & kAudioFormatFlagIsBigEndian) != 0
-                let isPlanar = (flags & kAudioFormatFlagIsNonInterleaved) != 0 || abl.count > 1
-                let bitsPerComponent = Int(asbd.mBitsPerChannel)
-                let bytesPerComponent = bitsPerComponent / 8
-                let sourceChannels = Int(asbd.mChannelsPerFrame)
-
-                let frameCount: Int
-                let interleavedFrameStride: Int
-
-                if isPlanar {
-                    interleavedFrameStride = bytesPerComponent
-                    let buf0Frames = Int(abl[0].mDataByteSize) / bytesPerComponent
-                    if abl.count >= 2 {
-                        let buf1Frames = Int(abl[1].mDataByteSize) / bytesPerComponent
-                        frameCount = min(totalSamplesInBuffer, min(buf0Frames, buf1Frames))
-                    } else {
-                        frameCount = min(totalSamplesInBuffer, buf0Frames)
-                    }
-                } else {
-                    let computedStride = bytesPerComponent * sourceChannels
-                    interleavedFrameStride = max(Int(asbd.mBytesPerFrame), computedStride)
-                    guard interleavedFrameStride > 0 else { return }
-                    let availableFrames = Int(abl[0].mDataByteSize) / interleavedFrameStride
-                    frameCount = min(totalSamplesInBuffer, availableFrames)
-                }
-
-                // Canonical output: Interleaved Stereo (2ch) * Int16 (2 bytes) = 4 bytes per frame
-                let outPCMByteCount = frameCount * 4
-                guard frameCount > 0,
-                      outPCMByteCount > 0,
-                      UInt32(outPCMByteCount) <= MirrorProtocol.maxPayloadLength else {
-                    return
-                }
-
-                stateLock.lock()
-                guard isConnectionReady, isAudioEnabled, inFlightAudioPackets < Self.maxInFlightAudioPackets else {
-                    stateLock.unlock()
-                    return
-                }
-                latestObservedAudioConfig = audioConfig
-                let shouldPrependConfig = (lastSentAudioConfig != audioConfig)
-                if shouldPrependConfig {
-                    lastSentAudioConfig = audioConfig
-                }
-                inFlightAudioPackets += 1
-                let generation = connectionGeneration
-                stateLock.unlock()
-
-                reservedGeneration = generation
-
-                let configPayload = shouldPrependConfig ? audioConfig.serializePayload() : nil
-                let configPacketSize = configPayload.map { MirrorProtocol.headerSize + $0.count } ?? 0
-                let pcmPacketSize = MirrorProtocol.headerSize + outPCMByteCount
-
-                var outData = Data(count: configPacketSize + pcmPacketSize)
-                outData.withUnsafeMutableBytes { outRaw in
-                    guard let outBase = outRaw.baseAddress else { return }
-                    var offset = 0
-
-                    if let configPayload {
-                        MirrorProtocol.writeHeader(
-                            type: .audioConfig,
-                            pts: ptsUs,
-                            payloadLength: UInt32(configPayload.count),
-                            to: outBase
-                        )
-                        offset += MirrorProtocol.headerSize
-                        configPayload.copyBytes(
-                            to: outBase.advanced(by: offset).assumingMemoryBound(to: UInt8.self),
-                            count: configPayload.count
-                        )
-                        offset += configPayload.count
-                    }
-
-                    MirrorProtocol.writeHeader(
-                        type: .audioPCM,
-                        pts: ptsUs,
-                        payloadLength: UInt32(outPCMByteCount),
-                        to: outBase.advanced(by: offset)
-                    )
-                    offset += MirrorProtocol.headerSize
-
-                    let dst = outBase.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                    let leftSrc = firstData.assumingMemoryBound(to: UInt8.self)
-                    let rightPlanarSrc: UnsafePointer<UInt8>? = (isPlanar && abl.count >= 2 && abl[1].mData != nil)
-                        ? UnsafePointer(abl[1].mData!.assumingMemoryBound(to: UInt8.self))
-                        : nil
-
-                    var dstOffset = 0
-                    for f in 0..<frameCount {
-                        let leftSample: Int16
-                        let rightSample: Int16
-
-                        if isPlanar {
-                            let sampleByteOffset = f * bytesPerComponent
-                            leftSample = Self.decodeToInt16(
-                                from: leftSrc,
-                                offset: sampleByteOffset,
-                                bits: bitsPerComponent,
-                                isFloat: isFloat,
-                                isBigEndian: isBigEndian
-                            )
-                            if let rightPlanarSrc {
-                                rightSample = Self.decodeToInt16(
-                                    from: rightPlanarSrc,
-                                    offset: sampleByteOffset,
-                                    bits: bitsPerComponent,
-                                    isFloat: isFloat,
-                                    isBigEndian: isBigEndian
-                                )
-                            } else {
-                                rightSample = leftSample
-                            }
-                        } else {
-                            let frameOffset = f * interleavedFrameStride
-                            leftSample = Self.decodeToInt16(
-                                from: leftSrc,
-                                offset: frameOffset,
-                                bits: bitsPerComponent,
-                                isFloat: isFloat,
-                                isBigEndian: isBigEndian
-                            )
-                            if sourceChannels >= 2 {
-                                rightSample = Self.decodeToInt16(
-                                    from: leftSrc,
-                                    offset: frameOffset + bytesPerComponent,
-                                    bits: bitsPerComponent,
-                                    isFloat: isFloat,
-                                    isBigEndian: isBigEndian
-                                )
-                            } else {
-                                rightSample = leftSample
-                            }
-                        }
-
-                        let lBits = UInt16(bitPattern: leftSample)
-                        let rBits = UInt16(bitPattern: rightSample)
-                        dst[dstOffset] = UInt8(lBits & 0xFF)
-                        dst[dstOffset + 1] = UInt8((lBits >> 8) & 0xFF)
-                        dst[dstOffset + 2] = UInt8(rBits & 0xFF)
-                        dst[dstOffset + 3] = UInt8((rBits >> 8) & 0xFF)
-                        dstOffset += 4
-                    }
-                }
-
-                wirePacket = outData
+            if fallbackPCM != nil {
+                extractedPCM = (fallbackPCM, noErr)
             }
         }
 
-        guard let wireData = wirePacket, let generation = reservedGeneration else {
-            if let generation = reservedGeneration {
-                decrementAudioInFlight(forGeneration: generation)
-            }
+        guard let canonicalPCM = extractedPCM.pcmBytes,
+              !canonicalPCM.isEmpty,
+              UInt32(canonicalPCM.count) <= MirrorProtocol.maxPayloadLength else {
+            recordAudioExtractionError(extractedPCM.status != noErr ? extractedPCM.status : -12733)
             return
+        }
+
+        stateLock.lock()
+        guard isConnectionReady, isAudioEnabled, inFlightAudioPackets < Self.maxInFlightAudioPackets else {
+            stateLock.unlock()
+            return
+        }
+        lastAudioErrorStatus = 0
+        latestObservedAudioConfig = audioConfig
+        let shouldPrependConfig = (lastSentAudioConfig != audioConfig)
+        if shouldPrependConfig {
+            lastSentAudioConfig = audioConfig
+        }
+        inFlightAudioPackets += 1
+        let generation = connectionGeneration
+        stateLock.unlock()
+
+        let configPayload = shouldPrependConfig ? audioConfig.serializePayload() : nil
+        let configPacketSize = configPayload.map { MirrorProtocol.headerSize + $0.count } ?? 0
+        let pcmPacketSize = MirrorProtocol.headerSize + canonicalPCM.count
+
+        var wireData = Data(count: configPacketSize + pcmPacketSize)
+        wireData.withUnsafeMutableBytes { outRaw in
+            guard let outBase = outRaw.baseAddress else { return }
+            var offset = 0
+
+            if let configPayload {
+                MirrorProtocol.writeHeader(
+                    type: .audioConfig,
+                    pts: ptsUs,
+                    payloadLength: UInt32(configPayload.count),
+                    to: outBase
+                )
+                offset += MirrorProtocol.headerSize
+                configPayload.copyBytes(
+                    to: outBase.advanced(by: offset).assumingMemoryBound(to: UInt8.self),
+                    count: configPayload.count
+                )
+                offset += configPayload.count
+            }
+
+            MirrorProtocol.writeHeader(
+                type: .audioPCM,
+                pts: ptsUs,
+                payloadLength: UInt32(canonicalPCM.count),
+                to: outBase.advanced(by: offset)
+            )
+            offset += MirrorProtocol.headerSize
+
+            canonicalPCM.withUnsafeBufferPointer { pcmPtr in
+                guard let srcBase = pcmPtr.baseAddress else { return }
+                outBase.advanced(by: offset)
+                    .assumingMemoryBound(to: UInt8.self)
+                    .update(from: srcBase, count: canonicalPCM.count)
+            }
         }
 
         networkQueue.async { [weak self] in
@@ -410,7 +336,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
             activeConnection.send(content: wireData, completion: .contentProcessed { [weak self] sendError in
                 guard let self else { return }
                 self.decrementAudioInFlight(forGeneration: generation)
-                if sendError != nil {
+                if sendError == nil {
+                    self.stateLock.lock()
+                    self.audioPacketsSent &+= 1
+                    self.stateLock.unlock()
+                } else {
                     self.networkQueue.async { [weak self] in
                         guard let self, self.connection === activeConnection else { return }
                         self.resetActiveConnection()
@@ -418,6 +348,256 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 }
             })
         }
+    }
+
+    /// Two-step dynamic `AudioBufferList` sizing & extraction (`flags: 0`).
+    private func extractCanonicalStereoPCMFromAudioBufferList(
+        sampleBuffer: CMSampleBuffer,
+        asbd: AudioStreamBasicDescription,
+        totalSamples: Int
+    ) -> (pcmBytes: [UInt8]?, status: OSStatus) {
+        var listSize = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &listSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            blockBufferOut: nil
+        )
+
+        guard sizeStatus == noErr, listSize >= MemoryLayout<AudioBufferList>.size else {
+            return (nil, sizeStatus != noErr ? sizeStatus : -12734)
+        }
+
+        let rawABLPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: listSize,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer {
+            rawABLPtr.deallocate()
+        }
+
+        let ablPtr = rawABLPtr.bindMemory(to: AudioBufferList.self, capacity: 1)
+        var retainedBlockBuffer: CMBlockBuffer?
+
+        let fetchStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: listSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            blockBufferOut: &retainedBlockBuffer
+        )
+
+        guard fetchStatus == noErr else {
+            return (nil, fetchStatus)
+        }
+
+        return withExtendedLifetime(retainedBlockBuffer) {
+            let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+            guard !abl.isEmpty,
+                  let buf0Data = abl[0].mData,
+                  abl[0].mDataByteSize > 0 else {
+                return (nil, -12735)
+            }
+
+            let flags = asbd.mFormatFlags
+            let isFloat = (flags & kAudioFormatFlagIsFloat) != 0
+            let isBigEndian = (flags & kAudioFormatFlagIsBigEndian) != 0
+            let isPlanar = (flags & kAudioFormatFlagIsNonInterleaved) != 0 || abl.count > 1
+            let bits = Int(asbd.mBitsPerChannel)
+            let bytesPerSample = bits / 8
+            let srcChannels = Int(asbd.mChannelsPerFrame)
+            guard bytesPerSample > 0 else { return (nil, -12736) }
+
+            let leftPtr = UnsafePointer(buf0Data.assumingMemoryBound(to: UInt8.self))
+
+            if isPlanar {
+                let buf0Frames = Int(abl[0].mDataByteSize) / bytesPerSample
+                let rightPtr: UnsafePointer<UInt8>?
+                let frameCount: Int
+
+                if abl.count >= 2, let buf1Data = abl[1].mData, abl[1].mDataByteSize > 0 {
+                    let buf1Frames = Int(abl[1].mDataByteSize) / bytesPerSample
+                    frameCount = min(totalSamples, min(buf0Frames, buf1Frames))
+                    rightPtr = UnsafePointer(buf1Data.assumingMemoryBound(to: UInt8.self))
+                } else {
+                    frameCount = min(totalSamples, buf0Frames)
+                    rightPtr = nil
+                }
+
+                guard frameCount > 0 else { return (nil, -12737) }
+                let converted = Self.convertToCanonicalStereoInt16LE(
+                    frameCount: frameCount,
+                    leftPtr: leftPtr,
+                    rightPlanarPtr: rightPtr,
+                    interleavedStride: bytesPerSample,
+                    rightInterleavedOffset: 0,
+                    bitsPerChannel: bits,
+                    isFloat: isFloat,
+                    isBigEndian: isBigEndian
+                )
+                return (converted, noErr)
+            } else {
+                let frameStride = max(Int(asbd.mBytesPerFrame), bytesPerSample * srcChannels)
+                guard frameStride > 0 else { return (nil, -12738) }
+                let availableFrames = Int(abl[0].mDataByteSize) / frameStride
+                let frameCount = min(totalSamples, availableFrames)
+                guard frameCount > 0 else { return (nil, -12739) }
+
+                let rightOffset = srcChannels >= 2 ? bytesPerSample : 0
+                let converted = Self.convertToCanonicalStereoInt16LE(
+                    frameCount: frameCount,
+                    leftPtr: leftPtr,
+                    rightPlanarPtr: nil,
+                    interleavedStride: frameStride,
+                    rightInterleavedOffset: rightOffset,
+                    bitsPerChannel: bits,
+                    isFloat: isFloat,
+                    isBigEndian: isBigEndian
+                )
+                return (converted, noErr)
+            }
+        }
+    }
+
+    /// Fallback extractor reading directly from `CMSampleBufferGetDataBuffer` + `CMBlockBufferCopyDataBytes`.
+    private func extractCanonicalStereoPCMFromBlockBuffer(
+        sampleBuffer: CMSampleBuffer,
+        asbd: AudioStreamBasicDescription,
+        totalSamples: Int
+    ) -> [UInt8]? {
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+            return nil
+        }
+
+        let totalByteLength = CMBlockBufferGetDataLength(blockBuffer)
+        guard totalByteLength > 0 else { return nil }
+
+        var rawBytes = [UInt8](repeating: 0, count: totalByteLength)
+        let copyStatus = rawBytes.withUnsafeMutableBytes { rawBuf -> OSStatus in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(
+                blockBuffer,
+                atOffset: 0,
+                dataLength: totalByteLength,
+                destination: base
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+
+        let flags = asbd.mFormatFlags
+        let isFloat = (flags & kAudioFormatFlagIsFloat) != 0
+        let isBigEndian = (flags & kAudioFormatFlagIsBigEndian) != 0
+        let isPlanar = (flags & kAudioFormatFlagIsNonInterleaved) != 0
+        let bits = Int(asbd.mBitsPerChannel)
+        let bytesPerSample = bits / 8
+        let srcChannels = Int(asbd.mChannelsPerFrame)
+        guard bytesPerSample > 0, srcChannels >= 1 else { return nil }
+
+        return rawBytes.withUnsafeBufferPointer { bufPtr -> [UInt8]? in
+            guard let basePtr = bufPtr.baseAddress else { return nil }
+
+            if isPlanar && srcChannels >= 2 {
+                let perChannelBytes = totalByteLength / srcChannels
+                let availableFrames = perChannelBytes / bytesPerSample
+                let frameCount = min(totalSamples, availableFrames)
+                guard frameCount > 0 else { return nil }
+
+                let rightPtr = basePtr.advanced(by: perChannelBytes)
+                return Self.convertToCanonicalStereoInt16LE(
+                    frameCount: frameCount,
+                    leftPtr: basePtr,
+                    rightPlanarPtr: rightPtr,
+                    interleavedStride: bytesPerSample,
+                    rightInterleavedOffset: 0,
+                    bitsPerChannel: bits,
+                    isFloat: isFloat,
+                    isBigEndian: isBigEndian
+                )
+            } else {
+                let frameStride = isPlanar ? bytesPerSample : max(Int(asbd.mBytesPerFrame), bytesPerSample * srcChannels)
+                guard frameStride > 0 else { return nil }
+                let availableFrames = totalByteLength / frameStride
+                let frameCount = min(totalSamples, availableFrames)
+                guard frameCount > 0 else { return nil }
+
+                let rightOffset = (!isPlanar && srcChannels >= 2) ? bytesPerSample : 0
+                return Self.convertToCanonicalStereoInt16LE(
+                    frameCount: frameCount,
+                    leftPtr: basePtr,
+                    rightPlanarPtr: nil,
+                    interleavedStride: frameStride,
+                    rightInterleavedOffset: rightOffset,
+                    bitsPerChannel: bits,
+                    isFloat: isFloat,
+                    isBigEndian: isBigEndian
+                )
+            }
+        }
+    }
+
+    private static func convertToCanonicalStereoInt16LE(
+        frameCount: Int,
+        leftPtr: UnsafePointer<UInt8>,
+        rightPlanarPtr: UnsafePointer<UInt8>?,
+        interleavedStride: Int,
+        rightInterleavedOffset: Int,
+        bitsPerChannel: Int,
+        isFloat: Bool,
+        isBigEndian: Bool
+    ) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: frameCount * 4)
+        out.withUnsafeMutableBufferPointer { dstBuf in
+            guard let dst = dstBuf.baseAddress else { return }
+            var dstOffset = 0
+
+            for f in 0..<frameCount {
+                let sampleBaseOffset = f * interleavedStride
+                let leftSample = decodeToInt16(
+                    from: leftPtr,
+                    offset: sampleBaseOffset,
+                    bits: bitsPerChannel,
+                    isFloat: isFloat,
+                    isBigEndian: isBigEndian
+                )
+
+                let rightSample: Int16
+                if let rightPlanarPtr {
+                    rightSample = decodeToInt16(
+                        from: rightPlanarPtr,
+                        offset: sampleBaseOffset,
+                        bits: bitsPerChannel,
+                        isFloat: isFloat,
+                        isBigEndian: isBigEndian
+                    )
+                } else if rightInterleavedOffset > 0 {
+                    rightSample = decodeToInt16(
+                        from: leftPtr,
+                        offset: sampleBaseOffset + rightInterleavedOffset,
+                        bits: bitsPerChannel,
+                        isFloat: isFloat,
+                        isBigEndian: isBigEndian
+                    )
+                } else {
+                    rightSample = leftSample
+                }
+
+                let lBits = UInt16(bitPattern: leftSample)
+                let rBits = UInt16(bitPattern: rightSample)
+                dst[dstOffset] = UInt8(lBits & 0xFF)
+                dst[dstOffset + 1] = UInt8((lBits >> 8) & 0xFF)
+                dst[dstOffset + 2] = UInt8(rBits & 0xFF)
+                dst[dstOffset + 3] = UInt8((rBits >> 8) & 0xFF)
+                dstOffset += 4
+            }
+        }
+        return out
     }
 
     @inline(__always)
@@ -453,6 +633,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard sample.isFinite else { return 0 }
             let clamped = max(-1.0, min(1.0, sample))
             return Int16((clamped * 32767.0).rounded())
+        } else if !isFloat && bits == 24 {
+            let topWord: UInt16
+            if isBigEndian {
+                topWord = (UInt16(ptr[offset]) << 8) | UInt16(ptr[offset + 1])
+            } else {
+                topWord = UInt16(ptr[offset + 1]) | (UInt16(ptr[offset + 2]) << 8)
+            }
+            return Int16(bitPattern: topWord)
         } else if !isFloat && bits == 32 {
             let topWord: UInt16
             if isBigEndian {
@@ -463,6 +651,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return Int16(bitPattern: topWord)
         }
         return 0
+    }
+
+    private func recordAudioExtractionError(_ status: OSStatus) {
+        stateLock.lock()
+        audioExtractErrors &+= 1
+        lastAudioErrorStatus = status
+        stateLock.unlock()
     }
 
     private func decrementAudioInFlight(forGeneration generation: UInt64) {
@@ -574,7 +769,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
         connection = newConnection
         connectionAttemptStartNs = DispatchTime.now().uptimeNanoseconds
         parser.reset()
-        heartbeatSequence = 0
         markConnectionState(ready: false)
 
         newConnection.stateUpdateHandler = { [weak self] state in
@@ -583,7 +777,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             switch state {
             case .ready:
                 self.markConnectionState(ready: true)
-                // Arm TCP receive loop immediately upon .ready so audioControl (type 6) is processed right away.
+                // Start TCP receive loop immediately upon .ready (including after every reconnect).
                 self.receiveNext(on: newConnection)
                 self.videoEncoder.requestKeyframe()
                 self.resendCachedAudioConfigIfEnabled(on: newConnection)
@@ -626,6 +820,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         parser.reset()
     }
 
+    /// Sends 1-second `AUD_DBG` diagnostic heartbeat via `ping` (type 0).
     private func startHeartbeatTimer(on targetConnection: NWConnection) {
         stopHeartbeatTimer()
 
@@ -633,8 +828,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
         timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
         timer.setEventHandler { [weak self] in
             guard let self, self.isActive, self.connection === targetConnection else { return }
-            self.heartbeatSequence += 1
-            let message = "EXT_HEARTBEAT #\(self.heartbeatSequence)"
+
+            self.stateLock.lock()
+            let enFlag = self.isAudioEnabled ? 1 : 0
+            let callbacks = self.audioAppCallbacks
+            let errStatus = self.lastAudioErrorStatus
+            let sentPkts = self.audioPacketsSent
+            let fmt = self.lastAudioFormatSummary
+            self.stateLock.unlock()
+
+            let message = "AUD_DBG en=\(enFlag) cb=\(callbacks) err=\(errStatus) sent=\(sentPkts) fmt=\(fmt)"
             let packet = MirrorPacket(
                 type: .ping,
                 pts: MirrorProtocol.currentTimestampMicroseconds(),

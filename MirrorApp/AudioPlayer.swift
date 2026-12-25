@@ -6,7 +6,7 @@ import Foundation
 /// Car-friendly audio behavior:
 /// - Does not start `AVAudioEngine` or activate `AVAudioSession` while disabled, keeping iPad music untouched.
 /// - Uses `.playback` with `[.mixWithOthers]` when enabled so iPhone stereo audio and iPad music play together cleanly.
-/// - Schedules Float32 non-interleaved `AVAudioPCMBuffer`s converted from canonical Interleaved Int16 LE packets.
+/// - Always outputs a 2-channel stereo non-interleaved Float32 graph (upmixing 1ch mono to centered L+R if needed).
 /// - Caps queued buffers (`pendingBuffers < 6`) to keep latency under ~80 ms without clock drift.
 final class AudioPlayer {
     private static let maxPendingBuffers = 6
@@ -25,7 +25,7 @@ final class AudioPlayer {
     private var isGraphConnected = false
 
     private var activeConfig: MirrorAudioConfig?
-    private var activeFormat: AVAudioFormat?
+    private var activeStereoFormat: AVAudioFormat?
 
     private var engineConfigObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
@@ -79,7 +79,7 @@ final class AudioPlayer {
 
             if enabled && listenerActive {
                 self.activateSharedPlaybackSessionIfNeeded()
-                if let format = self.activeFormat {
+                if let format = self.activeStereoFormat {
                     self.connectGraphIfNeededLocked(format: format)
                 }
             } else {
@@ -94,7 +94,7 @@ final class AudioPlayer {
         audioQueue.async { [weak self] in
             guard let self else { return }
             self.resetPendingCount()
-            if self.playerNode.isPlaying {
+            if self.playerNode.engine != nil, self.engine.isRunning, self.playerNode.isPlaying {
                 self.playerNode.stop()
             }
         }
@@ -106,7 +106,7 @@ final class AudioPlayer {
             guard let self else { return }
             self.stopEngineAndPlayerLocked()
             self.activeConfig = nil
-            self.activeFormat = nil
+            self.activeStereoFormat = nil
             self.isGraphConnected = false
             if !keepSessionIfEnabledAndListening {
                 self.deactivateAudioSessionIfNeeded()
@@ -122,36 +122,14 @@ final class AudioPlayer {
         }
 
         audioQueue.async { [weak self] in
-            guard let self else { return }
-            if self.activeConfig == config, self.activeFormat != nil {
-                return
-            }
-
-            guard let newFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: Double(config.sampleRate),
-                channels: AVAudioChannelCount(config.channels),
-                interleaved: false
-            ) else {
-                return
-            }
-
-            self.stopEngineAndPlayerLocked()
-            self.activeConfig = config
-            self.activeFormat = newFormat
-            self.isGraphConnected = false
-
-            if self.isEnabled {
-                self.activateSharedPlaybackSessionIfNeeded()
-                self.connectGraphIfNeededLocked(format: newFormat)
-            }
+            self?.applyAudioConfigLocked(config)
         }
 
         return config
     }
 
-    /// Converts canonical Interleaved Int16 Little-Endian `audioPCM` (`type = 4`) into a Float32 non-interleaved
-    /// `AVAudioPCMBuffer` and schedules it immediately on `AVAudioPlayerNode`.
+    /// Converts canonical Interleaved Int16 Little-Endian `audioPCM` (`type = 4`) into a 2-channel Float32
+    /// non-interleaved `AVAudioPCMBuffer` and schedules it immediately on `AVAudioPlayerNode`.
     func handleAudioPCMPayload(_ payload: Data) {
         guard !payload.isEmpty else { return }
 
@@ -165,18 +143,23 @@ final class AudioPlayer {
         }
 
         audioQueue.async { [weak self] in
-            guard let self,
-                  self.isEnabled,
-                  let config = self.activeConfig,
-                  let format = self.activeFormat else {
+            guard let self, self.isEnabled else { return }
+
+            // Fallback to default 48kHz stereo if a PCM packet ever arrives ahead of audioConfig.
+            if self.activeConfig == nil || self.activeStereoFormat == nil {
+                self.applyAudioConfigLocked(MirrorAudioConfig(sampleRate: 48_000, channels: 2, bitsPerChannel: 16))
+            }
+
+            guard let config = self.activeConfig,
+                  let stereoFormat = self.activeStereoFormat else {
                 return
             }
 
-            let channels = Int(config.channels)
-            let bytesPerFrame = channels * 2
-            guard bytesPerFrame > 0 else { return }
+            let sourceChannels = Int(config.channels)
+            let bytesPerSourceFrame = sourceChannels * 2
+            guard bytesPerSourceFrame > 0 else { return }
 
-            let frameCount = payload.count / bytesPerFrame
+            let frameCount = payload.count / bytesPerSourceFrame
             guard frameCount > 0 else { return }
 
             self.pendingLock.lock()
@@ -187,13 +170,13 @@ final class AudioPlayer {
             self.pendingLock.unlock()
 
             self.activateSharedPlaybackSessionIfNeeded()
-            self.connectGraphIfNeededLocked(format: format)
-            guard self.ensureEngineAndPlayerRunningLocked() else {
+            self.connectGraphIfNeededLocked(format: stereoFormat)
+            guard self.ensureEngineAndPlayerRunningLocked(format: stereoFormat) else {
                 return
             }
 
             guard let pcmBuffer = AVAudioPCMBuffer(
-                pcmFormat: format,
+                pcmFormat: stereoFormat,
                 frameCapacity: AVAudioFrameCount(frameCount)
             ),
             let floatChannels = pcmBuffer.floatChannelData else {
@@ -202,27 +185,30 @@ final class AudioPlayer {
 
             pcmBuffer.frameLength = AVAudioFrameCount(frameCount)
 
+            let leftDst = floatChannels[0]
+            let rightDst = floatChannels[1]
             let scale: Float = 1.0 / 32768.0
+
             payload.withUnsafeBytes { rawBuf in
                 guard let src = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
 
-                if channels == 2 {
-                    let leftDst = floatChannels[0]
-                    let rightDst = floatChannels[1]
+                if sourceChannels >= 2 {
                     var offset = 0
                     for f in 0..<frameCount {
                         let lWord = UInt16(src[offset]) | (UInt16(src[offset + 1]) << 8)
                         let rWord = UInt16(src[offset + 2]) | (UInt16(src[offset + 3]) << 8)
                         leftDst[f] = Float(Int16(bitPattern: lWord)) * scale
                         rightDst[f] = Float(Int16(bitPattern: rWord)) * scale
-                        offset += 4
+                        offset += bytesPerSourceFrame
                     }
                 } else {
-                    let monoDst = floatChannels[0]
+                    // 1-channel mono -> duplicate cleanly across both Left and Right stereo channels.
                     var offset = 0
                     for f in 0..<frameCount {
                         let word = UInt16(src[offset]) | (UInt16(src[offset + 1]) << 8)
-                        monoDst[f] = Float(Int16(bitPattern: word)) * scale
+                        let sample = Float(Int16(bitPattern: word)) * scale
+                        leftDst[f] = sample
+                        rightDst[f] = sample
                         offset += 2
                     }
                 }
@@ -240,6 +226,35 @@ final class AudioPlayer {
     }
 
     // MARK: - Private Engine & Session Management (exclusively on audioQueue)
+
+    private func applyAudioConfigLocked(_ config: MirrorAudioConfig) {
+        if activeConfig == config, activeStereoFormat != nil {
+            return
+        }
+
+        // Always build a 2-channel stereo playback format so both 1ch and 2ch inputs render full stereo.
+        guard let newStereoFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(config.sampleRate),
+            channels: 2,
+            interleaved: false
+        ) else {
+            return
+        }
+
+        let sampleRateChanged = (activeConfig?.sampleRate != config.sampleRate)
+        activeConfig = config
+        activeStereoFormat = newStereoFormat
+
+        if sampleRateChanged || !isGraphConnected {
+            stopEngineAndPlayerLocked()
+            isGraphConnected = false
+            if isEnabled {
+                activateSharedPlaybackSessionIfNeeded()
+                connectGraphIfNeededLocked(format: newStereoFormat)
+            }
+        }
+    }
 
     private func connectGraphIfNeededLocked(format: AVAudioFormat) {
         guard !isGraphConnected else { return }
@@ -261,13 +276,18 @@ final class AudioPlayer {
         isGraphConnected = true
     }
 
-    private func ensureEngineAndPlayerRunningLocked() -> Bool {
+    private func ensureEngineAndPlayerRunningLocked(format: AVAudioFormat) -> Bool {
         if !engine.isRunning {
+            if !isGraphConnected {
+                connectGraphIfNeededLocked(format: format)
+            }
             do {
                 try engine.start()
             } catch {
                 hasActivatedAudioSession = false
+                isGraphConnected = false
                 activateSharedPlaybackSessionIfNeeded()
+                connectGraphIfNeededLocked(format: format)
                 do {
                     try engine.start()
                 } catch {
@@ -330,7 +350,7 @@ final class AudioPlayer {
             guard let self else { return }
             self.resetPendingCount()
             self.isGraphConnected = false
-            if self.isEnabled, let format = self.activeFormat {
+            if self.isEnabled, let format = self.activeStereoFormat {
                 self.activateSharedPlaybackSessionIfNeeded()
                 self.connectGraphIfNeededLocked(format: format)
             }
@@ -354,7 +374,7 @@ final class AudioPlayer {
                 if self.isEnabled {
                     self.activateSharedPlaybackSessionIfNeeded()
                     self.isGraphConnected = false
-                    if let format = self.activeFormat {
+                    if let format = self.activeStereoFormat {
                         self.connectGraphIfNeededLocked(format: format)
                     }
                 }
@@ -379,7 +399,7 @@ final class AudioPlayer {
 
             if self.isEnabled {
                 self.activateSharedPlaybackSessionIfNeeded()
-                if let format = self.activeFormat {
+                if let format = self.activeStereoFormat {
                     self.connectGraphIfNeededLocked(format: format)
                 }
             }
