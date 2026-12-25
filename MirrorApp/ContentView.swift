@@ -10,59 +10,63 @@ enum MirrorRole: String, CaseIterable, Identifiable {
 
 struct ContentView: View {
     @State private var selectedRole: MirrorRole = UIDevice.current.userInterfaceIdiom == .pad ? .receiver : .sender
+    @StateObject private var receiverManager = ReceiverManager()
+    @StateObject private var senderManager = SenderManager()
 
-    private var deviceName: String {
-        UIDevice.current.name
-    }
-
-    private var systemVersionText: String {
-        "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+    private var deviceSubtitle: String {
+        "\(UIDevice.current.name) • \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
     }
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer()
+        VStack(spacing: 0) {
+            VStack(spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MirrorApp")
+                            .font(.title2.bold())
+                        Text(deviceSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("Phase 2")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.tint)
+                }
 
-            VStack(spacing: 8) {
-                Image(systemName: "rectangle.on.rectangle.angled")
-                    .font(.system(size: 56))
-                    .foregroundStyle(.tint)
-
-                Text("MirrorApp")
-                    .font(.largeTitle.bold())
-
-                Text("Phase 1: Build & Sideload OK")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
-            }
-
-            VStack(spacing: 6) {
-                Text(deviceName)
-                    .font(.title3.weight(.medium))
-                Text(systemVersionText)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding()
-            .frame(maxWidth: 360)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
-
-            VStack(spacing: 12) {
                 Picker("Role", selection: $selectedRole) {
                     ForEach(MirrorRole.allCases) { role in
                         Text(role.rawValue).tag(role)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 360)
-
-                Text("Selected: \(selectedRole.rawValue)")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
+            .padding(.horizontal)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
 
-            Spacer()
+            Divider()
+
+            Group {
+                switch selectedRole {
+                case .sender:
+                    SenderView(manager: senderManager)
+                case .receiver:
+                    ReceiverView(manager: receiverManager)
+                }
+            }
         }
-        .padding(24)
+        .onChange(of: selectedRole) { newRole in
+            switch newRole {
+            case .sender:
+                receiverManager.stopListening()
+            case .receiver:
+                senderManager.disconnect()
+                senderManager.stopBrowsing()
+            }
+        }
     }
 }
