@@ -18,6 +18,25 @@ struct ContentView: View {
     }
 
     var body: some View {
+        Group {
+            if selectedRole == .receiver && receiverManager.isReceivingVideo {
+                FullScreenVideoReceiverView(manager: receiverManager)
+            } else {
+                standardShellView
+            }
+        }
+        .onChange(of: selectedRole) { newRole in
+            switch newRole {
+            case .sender:
+                receiverManager.stopListening()
+            case .receiver:
+                senderManager.disconnect()
+                senderManager.stopBrowsing()
+            }
+        }
+    }
+
+    private var standardShellView: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
                 HStack {
@@ -29,7 +48,7 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text("Phase 2")
+                    Text("Phase 3")
                         .font(.caption.bold())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -57,15 +76,6 @@ struct ContentView: View {
                 case .receiver:
                     ReceiverView(manager: receiverManager)
                 }
-            }
-        }
-        .onChange(of: selectedRole) { newRole in
-            switch newRole {
-            case .sender:
-                receiverManager.stopListening()
-            case .receiver:
-                senderManager.disconnect()
-                senderManager.stopBrowsing()
             }
         }
     }

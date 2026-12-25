@@ -20,6 +20,32 @@ public enum MirrorProtocol {
     public static func currentTimestampMicroseconds() -> Int64 {
         Int64(DispatchTime.now().uptimeNanoseconds / 1_000)
     }
+
+    /// Writes a 13-byte MirrorPacket header directly into a raw destination buffer of at least 13 bytes.
+    public static func writeHeader(
+        type: MirrorPacketType,
+        pts: Int64,
+        payloadLength: UInt32,
+        to destination: UnsafeMutableRawPointer
+    ) {
+        let ptr = destination.assumingMemoryBound(to: UInt8.self)
+        ptr[0] = type.rawValue
+
+        let ptsBits = UInt64(bitPattern: pts)
+        ptr[1] = UInt8((ptsBits >> 56) & 0xFF)
+        ptr[2] = UInt8((ptsBits >> 48) & 0xFF)
+        ptr[3] = UInt8((ptsBits >> 40) & 0xFF)
+        ptr[4] = UInt8((ptsBits >> 32) & 0xFF)
+        ptr[5] = UInt8((ptsBits >> 24) & 0xFF)
+        ptr[6] = UInt8((ptsBits >> 16) & 0xFF)
+        ptr[7] = UInt8((ptsBits >> 8) & 0xFF)
+        ptr[8] = UInt8(ptsBits & 0xFF)
+
+        ptr[9] = UInt8((payloadLength >> 24) & 0xFF)
+        ptr[10] = UInt8((payloadLength >> 16) & 0xFF)
+        ptr[11] = UInt8((payloadLength >> 8) & 0xFF)
+        ptr[12] = UInt8(payloadLength & 0xFF)
+    }
 }
 
 public enum MirrorPacketType: UInt8, CustomStringConvertible {
@@ -68,21 +94,79 @@ public struct MirrorPacket {
     }
 
     public func serialize() -> Data {
-        var data = Data(capacity: MirrorProtocol.headerSize + payload.count)
-        data.append(type.rawValue)
-
-        var ptsBE = pts.bigEndian
-        withUnsafeBytes(of: &ptsBE) { data.append(contentsOf: $0) }
-
-        var lengthBE = UInt32(payload.count).bigEndian
-        withUnsafeBytes(of: &lengthBE) { data.append(contentsOf: $0) }
-
-        data.append(payload)
+        var data = Data(count: MirrorProtocol.headerSize + payload.count)
+        data.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            MirrorProtocol.writeHeader(
+                type: type,
+                pts: pts,
+                payloadLength: UInt32(payload.count),
+                to: base
+            )
+            if !payload.isEmpty {
+                payload.copyBytes(
+                    to: base.advanced(by: MirrorProtocol.headerSize).assumingMemoryBound(to: UInt8.self),
+                    count: payload.count
+                )
+            }
+        }
         return data
     }
 
     public var utf8Payload: String? {
         String(data: payload, encoding: .utf8)
+    }
+}
+
+/// Payload framing for `videoConfig` (`type = 1`):
+/// - Byte 0: `orientation: UInt8` (`CGImagePropertyOrientation.rawValue`, default 1 = `.up`)
+/// - Bytes 1..2: `spsLength: UInt16` (big-endian)
+/// - Next `spsLength` bytes: raw SPS NALU bytes
+/// - Next 2 bytes: `ppsLength: UInt16` (big-endian)
+/// - Next `ppsLength` bytes: raw PPS NALU bytes
+public struct MirrorVideoConfig: Equatable {
+    public let orientation: UInt8
+    public let sps: Data
+    public let pps: Data
+
+    public init(orientation: UInt8, sps: Data, pps: Data) {
+        self.orientation = (1...8).contains(orientation) ? orientation : 1
+        self.sps = sps
+        self.pps = pps
+    }
+
+    public func serializePayload() -> Data {
+        let spsLen = UInt16(clamping: sps.count)
+        let ppsLen = UInt16(clamping: pps.count)
+        var data = Data(capacity: 1 + 2 + Int(spsLen) + 2 + Int(ppsLen))
+        data.append(orientation)
+        data.append(UInt8((spsLen >> 8) & 0xFF))
+        data.append(UInt8(spsLen & 0xFF))
+        data.append(sps.prefix(Int(spsLen)))
+        data.append(UInt8((ppsLen >> 8) & 0xFF))
+        data.append(UInt8(ppsLen & 0xFF))
+        data.append(pps.prefix(Int(ppsLen)))
+        return data
+    }
+
+    public static func parse(from payload: Data) -> MirrorVideoConfig? {
+        return payload.withUnsafeBytes { raw in
+            guard raw.count >= 5 else { return nil }
+            let rawOrientation = raw[0]
+            let orientation: UInt8 = (1...8).contains(rawOrientation) ? rawOrientation : 1
+
+            let spsLen = (UInt16(raw[1]) << 8) | UInt16(raw[2])
+            let ppsHeaderOffset = 3 + Int(spsLen)
+            guard spsLen > 0, raw.count >= ppsHeaderOffset + 2 else { return nil }
+
+            let ppsLen = (UInt16(raw[ppsHeaderOffset]) << 8) | UInt16(raw[ppsHeaderOffset + 1])
+            let totalNeeded = ppsHeaderOffset + 2 + Int(ppsLen)
+            guard ppsLen > 0, raw.count >= totalNeeded, let base = raw.baseAddress else { return nil }
+
+            let sps = Data(bytes: base.advanced(by: 3), count: Int(spsLen))
+            let pps = Data(bytes: base.advanced(by: ppsHeaderOffset + 2), count: Int(ppsLen))
+            return MirrorVideoConfig(orientation: orientation, sps: sps, pps: pps)
+        }
     }
 }
 

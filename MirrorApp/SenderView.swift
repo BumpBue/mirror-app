@@ -29,9 +29,9 @@ struct SenderView: View {
                 .background(Color.accentColor.opacity(0.15), in: Circle())
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("BroadcastExtension Heartbeat")
+                Text("Start Screen Mirroring (H.264)")
                     .font(.subheadline.bold())
-                Text("Tap the record icon to start screen broadcast. The extension will auto-discover the iPad and send EXT_HEARTBEAT pings every 1s.")
+                Text("Tap the record icon to launch BroadcastExtension. It auto-discovers the iPad and streams 60fps hardware H.264 video.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

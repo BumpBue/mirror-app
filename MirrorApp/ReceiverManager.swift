@@ -16,6 +16,22 @@ private final class ReceiverClientSession {
 
 private final class ReceiverSessionStore {
     var sessions: [UUID: ReceiverClientSession] = [:]
+    var activeVideoSessionID: UUID?
+    var hasEnteredVideoMode = false
+
+    // Rolling throughput & frame counters (exclusively mutated on networkQueue)
+    var framesInWindow = 0
+    var bytesInWindow = 0
+    var packetsInWindow = 0
+    var windowStartUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+
+    func resetVideoMetrics() {
+        hasEnteredVideoMode = false
+        framesInWindow = 0
+        bytesInWindow = 0
+        packetsInWindow = 0
+        windowStartUptimeNs = DispatchTime.now().uptimeNanoseconds
+    }
 }
 
 @MainActor
@@ -28,7 +44,17 @@ final class ReceiverManager: ObservableObject {
     @Published private(set) var receivedPacketCount = 0
     @Published private(set) var logs: [LogEntry] = []
 
-    private let networkQueue = DispatchQueue(label: "com.localmirror.receiver.network", qos: .userInitiated)
+    // Phase 3 Video Streaming State
+    @Published private(set) var isReceivingVideo = false
+    @Published var isHUDVisible = false
+    @Published private(set) var videoOrientation: UInt8 = 1
+    @Published private(set) var videoResolutionText = "--"
+    @Published private(set) var videoFPS: Double = 0
+    @Published private(set) var videoBitrateMbps: Double = 0
+
+    let videoDecoder = VideoStreamDecoder()
+
+    private let networkQueue = DispatchQueue(label: "com.localmirror.receiver.network", qos: .userInteractive)
     private let sessionStore = ReceiverSessionStore()
     private var listener: NWListener?
 
@@ -89,19 +115,41 @@ final class ReceiverManager: ObservableObject {
         listeningPort = nil
         statusText = "Stopped"
         connectedClients = []
+        endFullScreenVideoUI(logMessage: nil)
         UIApplication.shared.isIdleTimerDisabled = false
 
         let store = sessionStore
+        let decoder = videoDecoder
         networkQueue.async {
             activeListener?.cancel()
             let allSessions = store.sessions.values
             store.sessions.removeAll()
+            store.activeVideoSessionID = nil
+            store.resetVideoMetrics()
+            decoder.resetParserState()
             for session in allSessions {
                 session.connection.cancel()
             }
         }
 
         appendLog("Listener stopped.")
+    }
+
+    /// Disconnects the currently streaming video client and returns to the Receiver waiting screen.
+    func disconnectActiveVideoStream() {
+        endFullScreenVideoUI(logMessage: "Disconnected active video stream.")
+
+        let store = sessionStore
+        let decoder = videoDecoder
+        networkQueue.async { [weak self] in
+            decoder.resetParserState()
+            store.resetVideoMetrics()
+            guard let videoID = store.activeVideoSessionID else { return }
+            store.activeVideoSessionID = nil
+            if let session = store.sessions[videoID] {
+                self?.closeSession(session)
+            }
+        }
     }
 
     func clearLogs() {
@@ -167,7 +215,7 @@ final class ReceiverManager: ObservableObject {
     }
 
     nonisolated private func receiveNext(on session: ReceiverClientSession) {
-        session.connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+        session.connection.receive(minimumIncompleteLength: 1, maximumLength: 131072) { [weak self] data, _, isComplete, error in
             guard let self else { return }
 
             if let data, !data.isEmpty {
@@ -222,8 +270,49 @@ final class ReceiverManager: ObservableObject {
 
             Task { @MainActor in
                 self.receivedPacketCount += 1
-                self.appendLog("PING [\(session.endpointDescription)]: \"\(text)\" -> PONG sent")
+                if !self.isReceivingVideo {
+                    self.appendLog("PING [\(session.endpointDescription)]: \"\(text)\" -> PONG sent")
+                }
             }
+
+        case .videoConfig:
+            adoptVideoSessionIfNeeded(session)
+            sessionStore.bytesInWindow += MirrorProtocol.headerSize + packet.payload.count
+            sessionStore.packetsInWindow += 1
+
+            if let meta = videoDecoder.handleVideoConfigPayload(packet.payload) {
+                let resString = "\(meta.visualWidth)×\(meta.visualHeight)"
+                let orientation = meta.orientation
+                Task { @MainActor in
+                    if self.videoOrientation != orientation {
+                        self.videoOrientation = orientation
+                    }
+                    if self.videoResolutionText != resString {
+                        self.videoResolutionText = resString
+                        self.appendLog("Video config: \(resString) (orientation=\(orientation))")
+                    }
+                }
+            }
+
+        case .videoFrame:
+            adoptVideoSessionIfNeeded(session)
+            let wireBytes = MirrorProtocol.headerSize + packet.payload.count
+            sessionStore.bytesInWindow += wireBytes
+            sessionStore.packetsInWindow += 1
+
+            let enqueued = videoDecoder.handleVideoFrame(avccPayload: packet.payload, ptsMicros: packet.pts)
+            if enqueued {
+                sessionStore.framesInWindow += 1
+                if !sessionStore.hasEnteredVideoMode {
+                    sessionStore.hasEnteredVideoMode = true
+                    sessionStore.windowStartUptimeNs = DispatchTime.now().uptimeNanoseconds
+                    Task { @MainActor in
+                        self.enterFullScreenVideoUI()
+                    }
+                }
+            }
+
+            reportVideoMetricsIfNeeded()
 
         default:
             Task { @MainActor in
@@ -233,13 +322,83 @@ final class ReceiverManager: ObservableObject {
         }
     }
 
+    nonisolated private func adoptVideoSessionIfNeeded(_ session: ReceiverClientSession) {
+        if sessionStore.activeVideoSessionID != session.id {
+            if sessionStore.activeVideoSessionID != nil {
+                videoDecoder.resetParserState()
+                sessionStore.resetVideoMetrics()
+            }
+            sessionStore.activeVideoSessionID = session.id
+        }
+    }
+
+    nonisolated private func reportVideoMetricsIfNeeded() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let elapsedNs = nowNs &- sessionStore.windowStartUptimeNs
+        guard elapsedNs >= 500_000_000 else { return } // 2 Hz HUD refresh
+
+        let elapsedSec = Double(elapsedNs) / 1_000_000_000.0
+        let fps = Double(sessionStore.framesInWindow) / elapsedSec
+        let mbps = (Double(sessionStore.bytesInWindow) * 8.0) / (elapsedSec * 1_000_000.0)
+        let packetDelta = sessionStore.packetsInWindow
+
+        sessionStore.framesInWindow = 0
+        sessionStore.bytesInWindow = 0
+        sessionStore.packetsInWindow = 0
+        sessionStore.windowStartUptimeNs = nowNs
+
+        Task { @MainActor in
+            self.receivedPacketCount += packetDelta
+            self.videoFPS = fps
+            self.videoBitrateMbps = mbps
+        }
+    }
+
     nonisolated private func closeSession(_ session: ReceiverClientSession) {
         let existed = sessionStore.sessions.removeValue(forKey: session.id) != nil
+        let wasActiveVideo = (sessionStore.activeVideoSessionID == session.id)
+        if wasActiveVideo {
+            sessionStore.activeVideoSessionID = nil
+            sessionStore.resetVideoMetrics()
+            videoDecoder.resetParserState()
+        }
+
         session.connection.cancel()
-        if existed {
+
+        if existed || wasActiveVideo {
             Task { @MainActor in
-                self.updateConnectedClients(removing: session.endpointDescription)
+                if existed {
+                    self.updateConnectedClients(removing: session.endpointDescription)
+                }
+                if wasActiveVideo {
+                    self.endFullScreenVideoUI(logMessage: "Broadcast ended (\(session.endpointDescription)).")
+                }
             }
+        }
+    }
+
+    private func enterFullScreenVideoUI() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        if !isReceivingVideo {
+            isHUDVisible = false
+            isReceivingVideo = true
+            appendLog("Receiving H.264 stream — entered full-screen view.")
+        }
+    }
+
+    private func endFullScreenVideoUI(logMessage: String?) {
+        let wasReceiving = isReceivingVideo
+        isReceivingVideo = false
+        isHUDVisible = false
+        videoFPS = 0
+        videoBitrateMbps = 0
+        videoResolutionText = "--"
+        videoOrientation = 1
+        videoDecoder.flushAndReset()
+        UIApplication.shared.isIdleTimerDisabled = isListening
+
+        if wasReceiving, let logMessage {
+            appendLog(logMessage)
         }
     }
 
