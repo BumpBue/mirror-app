@@ -23,19 +23,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var latestObservedAudioConfig: MirrorAudioConfig?
     private var connectionGeneration: UInt64 = 0
 
-    // Live Extension Audio Diagnostics (reported once/sec via AUD_DBG ping)
-    private var audioAppCallbacks: UInt64 = 0
-    private var audioExtractErrors: UInt64 = 0
-    private var lastAudioErrorStatus: OSStatus = 0
-    private var audioPacketsSent: UInt64 = 0
-    private var lastAudioFormatSummary: String = "-"
-
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var connectionAttemptStartNs: UInt64 = 0
     private var lastDiscoveredEndpoint: NWEndpoint?
     private var reconnectTimer: DispatchSourceTimer?
-    private var heartbeatTimer: DispatchSourceTimer?
     private var parser = MirrorPacketParser()
     private var isActive = false
 
@@ -47,11 +39,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
         inFlightVideoPackets = 0
         inFlightAudioPackets = 0
         isConnectionReady = false
-        audioAppCallbacks = 0
-        audioExtractErrors = 0
-        lastAudioErrorStatus = 0
-        audioPacketsSent = 0
-        lastAudioFormatSummary = "-"
         stateLock.unlock()
 
         videoEncoder.onEncodedWireData = { [weak self] wireData in
@@ -177,26 +164,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     // MARK: - ReplayKit .audioApp Extraction -> Canonical Interleaved Int16 LE Stereo
 
     private func handleAudioAppSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer)
-        let asbdPtr = formatDesc.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0) }
-
-        var detectedSummary: String?
-        if let asbd = asbdPtr?.pointee {
-            detectedSummary = String(
-                format: "%d/%d/%d/0x%X",
-                Int(asbd.mSampleRate.rounded()),
-                asbd.mChannelsPerFrame,
-                asbd.mBitsPerChannel,
-                asbd.mFormatFlags
-            )
-        }
-
-        // Increment callback count at the very top BEFORE checking isAudioEnabled.
         stateLock.lock()
-        audioAppCallbacks &+= 1
-        if let detectedSummary {
-            lastAudioFormatSummary = detectedSummary
-        }
         let ready = isConnectionReady
         let audioEnabled = isAudioEnabled
         let audioInFlight = inFlightAudioPackets
@@ -206,22 +174,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
 
-        guard CMSampleBufferDataIsReady(sampleBuffer) else {
-            recordAudioExtractionError(-12730)
+        guard CMSampleBufferDataIsReady(sampleBuffer),
+              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
             return
         }
 
-        guard let asbd = asbdPtr?.pointee else {
-            recordAudioExtractionError(-12731)
-            return
-        }
-
+        let asbd = asbdPtr.pointee
         guard asbd.mFormatID == kAudioFormatLinearPCM,
               asbd.mSampleRate >= 8_000,
               asbd.mSampleRate <= 192_000,
               asbd.mChannelsPerFrame >= 1,
               (asbd.mBitsPerChannel == 16 || asbd.mBitsPerChannel == 24 || asbd.mBitsPerChannel == 32) else {
-            recordAudioExtractionError(-12732)
             return
         }
 
@@ -267,7 +231,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard let canonicalPCM = extractedPCM.pcmBytes,
               !canonicalPCM.isEmpty,
               UInt32(canonicalPCM.count) <= MirrorProtocol.maxPayloadLength else {
-            recordAudioExtractionError(extractedPCM.status != noErr ? extractedPCM.status : -12733)
             return
         }
 
@@ -276,7 +239,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             stateLock.unlock()
             return
         }
-        lastAudioErrorStatus = 0
         latestObservedAudioConfig = audioConfig
         let shouldPrependConfig = (lastSentAudioConfig != audioConfig)
         if shouldPrependConfig {
@@ -336,11 +298,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             activeConnection.send(content: wireData, completion: .contentProcessed { [weak self] sendError in
                 guard let self else { return }
                 self.decrementAudioInFlight(forGeneration: generation)
-                if sendError == nil {
-                    self.stateLock.lock()
-                    self.audioPacketsSent &+= 1
-                    self.stateLock.unlock()
-                } else {
+                if sendError != nil {
                     self.networkQueue.async { [weak self] in
                         guard let self, self.connection === activeConnection else { return }
                         self.resetActiveConnection()
@@ -653,13 +611,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return 0
     }
 
-    private func recordAudioExtractionError(_ status: OSStatus) {
-        stateLock.lock()
-        audioExtractErrors &+= 1
-        lastAudioErrorStatus = status
-        stateLock.unlock()
-    }
-
     private func decrementAudioInFlight(forGeneration generation: UInt64) {
         stateLock.lock()
         if connectionGeneration == generation {
@@ -781,7 +732,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 self.receiveNext(on: newConnection)
                 self.videoEncoder.requestKeyframe()
                 self.resendCachedAudioConfigIfEnabled(on: newConnection)
-                self.startHeartbeatTimer(on: newConnection)
             case .failed, .cancelled:
                 self.resetActiveConnection()
             default:
@@ -813,53 +763,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func resetActiveConnection() {
         markConnectionState(ready: false)
-        stopHeartbeatTimer()
         let old = connection
         connection = nil
         old?.cancel()
         parser.reset()
-    }
-
-    /// Sends 1-second `AUD_DBG` diagnostic heartbeat via `ping` (type 0).
-    private func startHeartbeatTimer(on targetConnection: NWConnection) {
-        stopHeartbeatTimer()
-
-        let timer = DispatchSource.makeTimerSource(queue: networkQueue)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
-        timer.setEventHandler { [weak self] in
-            guard let self, self.isActive, self.connection === targetConnection else { return }
-
-            self.stateLock.lock()
-            let enFlag = self.isAudioEnabled ? 1 : 0
-            let callbacks = self.audioAppCallbacks
-            let errStatus = self.lastAudioErrorStatus
-            let sentPkts = self.audioPacketsSent
-            let fmt = self.lastAudioFormatSummary
-            self.stateLock.unlock()
-
-            let message = "AUD_DBG en=\(enFlag) cb=\(callbacks) err=\(errStatus) sent=\(sentPkts) fmt=\(fmt)"
-            let packet = MirrorPacket(
-                type: .ping,
-                pts: MirrorProtocol.currentTimestampMicroseconds(),
-                payload: Data(message.utf8)
-            )
-            targetConnection.send(content: packet.serialize(), completion: .contentProcessed { [weak self] sendError in
-                if sendError != nil {
-                    self?.networkQueue.async { [weak self] in
-                        guard let self, self.connection === targetConnection else { return }
-                        self.resetActiveConnection()
-                    }
-                }
-            })
-        }
-
-        heartbeatTimer = timer
-        timer.resume()
-    }
-
-    private func stopHeartbeatTimer() {
-        heartbeatTimer?.cancel()
-        heartbeatTimer = nil
     }
 
     private func receiveNext(on targetConnection: NWConnection) {

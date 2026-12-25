@@ -48,12 +48,6 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text("Phase 4")
-                        .font(.caption.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.15), in: Capsule())
-                        .foregroundStyle(.tint)
                 }
 
                 Picker("Role", selection: $selectedRole) {

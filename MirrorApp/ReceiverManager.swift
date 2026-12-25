@@ -75,10 +75,9 @@ final class ReceiverManager: ObservableObject {
     @Published private(set) var videoBitrateMbps: Double = 0
     @Published var isFlipped180 = false
 
-    // Live Audio Telemetry & Diagnostics
+    // Live Audio Telemetry State
     @Published private(set) var audioSampleRate: UInt32 = 0
     @Published private(set) var audioPacketsPerSec: Double = 0
-    @Published private(set) var extensionAudioDebugText: String = ""
 
     @Published var isAspectFill: Bool {
         didSet {
@@ -105,10 +104,7 @@ final class ReceiverManager: ObservableObject {
             }
             return "\(rxPkts)/s"
         }
-        if extensionAudioDebugText.isEmpty {
-            return "WAIT"
-        }
-        return "WAIT \(extensionAudioDebugText)"
+        return "WAIT"
     }
 
     let videoDecoder = VideoStreamDecoder()
@@ -169,7 +165,6 @@ final class ReceiverManager: ObservableObject {
         listeningPort = nil
         statusText = "Stopped"
         connectedClients = []
-        extensionAudioDebugText = ""
 
         let activeListener = listener
         listener = nil
@@ -533,23 +528,10 @@ final class ReceiverManager: ObservableObject {
                 }
             })
 
-            if text.hasPrefix("AUD_DBG ") {
-                let compactBadge = Self.formatCompactAudioDebug(from: text)
-                Task { @MainActor in
-                    self.receivedPacketCount += 1
-                    if self.extensionAudioDebugText != compactBadge {
-                        self.extensionAudioDebugText = compactBadge
-                    }
-                }
-                if sessionStore.hasEnteredVideoMode {
-                    reportStreamMetricsIfNeeded()
-                }
-            } else {
-                Task { @MainActor in
-                    self.receivedPacketCount += 1
-                    if !self.isReceivingVideo {
-                        self.appendLog("PING [\(session.endpointDescription)]: \"\(text)\" -> PONG sent")
-                    }
+            Task { @MainActor in
+                self.receivedPacketCount += 1
+                if !self.isReceivingVideo {
+                    self.appendLog("PING [\(session.endpointDescription)]: \"\(text)\" -> PONG sent")
                 }
             }
 
@@ -624,16 +606,6 @@ final class ReceiverManager: ObservableObject {
         }
     }
 
-    nonisolated private static func formatCompactAudioDebug(from rawPing: String) -> String {
-        let body = rawPing.dropFirst("AUD_DBG ".count)
-        let parts = body.split(separator: " ").compactMap { token -> String? in
-            if token == "fmt=-" { return nil }
-            return token.replacingOccurrences(of: "=", with: ":")
-        }
-        guard !parts.isEmpty else { return "" }
-        return "[\(parts.joined(separator: " "))]"
-    }
-
     nonisolated private func adoptVideoSessionIfNeeded(_ session: ReceiverClientSession) {
         if sessionStore.activeVideoSessionID != session.id {
             if sessionStore.activeVideoSessionID != nil {
@@ -692,9 +664,6 @@ final class ReceiverManager: ObservableObject {
             Task { @MainActor in
                 if existed {
                     self.updateConnectedClients(removing: session.endpointDescription)
-                }
-                if self.connectedClients.isEmpty {
-                    self.extensionAudioDebugText = ""
                 }
                 if wasActiveVideo {
                     let keepAudioReady = self.shouldBeListening && self.isAudioEnabled

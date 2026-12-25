@@ -3,50 +3,74 @@ import SwiftUI
 struct SenderView: View {
     @ObservedObject var manager: SenderManager
 
+    @State private var showDiagnostics = false
     @State private var manualHost = ""
     @State private var manualPort = ""
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                broadcastExtensionCard
-                discoveredReceiversCard
-                manualConnectCard
-                connectionAndPingCard
-                logCard
+                primaryBroadcastCard
+                diagnosticsDisclosure
             }
             .padding()
         }
-        .onAppear {
-            manager.startBrowsing()
+        .onChange(of: showDiagnostics) { expanded in
+            if expanded {
+                manager.startBrowsing()
+            } else {
+                manager.disconnect()
+                manager.stopBrowsing()
+            }
         }
     }
 
-    private var broadcastExtensionCard: some View {
-        HStack(spacing: 16) {
+    private var primaryBroadcastCard: some View {
+        VStack(spacing: 18) {
             BroadcastPickerRepresentable()
-                .frame(width: 52, height: 52)
-                .background(Color.accentColor.opacity(0.15), in: Circle())
+                .frame(width: 72, height: 72)
+                .background(Color.accentColor.opacity(0.16), in: Circle())
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Start Screen Mirroring (H.264 + Stereo Audio)")
-                    .font(.subheadline.bold())
-                Text("Tap the record icon to launch BroadcastExtension. Auto-reconnects to iPad and streams 60fps H.264 video with optional lossless audio.")
-                    .font(.caption)
+            VStack(spacing: 6) {
+                Text("Start Screen Mirroring")
+                    .font(.title3.bold())
+                Text("Tap above and choose MirrorApp to mirror your iPhone screen and optional stereo audio to your iPad.")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
-            Spacer()
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .padding(.horizontal, 20)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var diagnosticsDisclosure: some View {
+        DisclosureGroup("Diagnostics", isExpanded: $showDiagnostics) {
+            VStack(spacing: 14) {
+                discoveredReceiversSection
+                Divider()
+                manualConnectSection
+                Divider()
+                connectionAndPingSection
+                Divider()
+                logSection
+            }
+            .padding(.top, 10)
+        }
+        .font(.subheadline.bold())
         .padding()
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var discoveredReceiversCard: some View {
+    private var discoveredReceiversSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Discovered Receivers (Bonjour)")
-                        .font(.subheadline.bold())
+                    Text("Discovered Receivers")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
                     Text(manager.browserStatusText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -91,14 +115,13 @@ struct SenderView: View {
                 }
             }
         }
-        .padding()
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var manualConnectCard: some View {
+    private var manualConnectSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Manual TCP Fallback")
-                .font(.subheadline.bold())
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
 
             HStack(spacing: 8) {
                 TextField("iPad IP (e.g. 192.168.1.42)", text: $manualHost)
@@ -117,11 +140,9 @@ struct SenderView: View {
                 .buttonStyle(.borderedProminent)
             }
         }
-        .padding()
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var connectionAndPingCard: some View {
+    private var connectionAndPingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Circle()
@@ -180,15 +201,14 @@ struct SenderView: View {
                 }
             }
         }
-        .padding()
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var logCard: some View {
+    private var logSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Sender Log")
-                    .font(.subheadline.bold())
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("Clear") {
                     manager.clearLogs()
@@ -215,7 +235,5 @@ struct SenderView: View {
                 }
             }
         }
-        .padding()
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 }

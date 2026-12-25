@@ -2,15 +2,14 @@ import SwiftUI
 
 struct ReceiverView: View {
     @ObservedObject var manager: ReceiverManager
+    @State private var showConnectionDetails = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 statusCard
                 audioPreferenceCard
-                networkInfoCard
-                clientsAndStatsCard
-                logCard
+                connectionDetailsDisclosure
             }
             .padding()
         }
@@ -33,7 +32,7 @@ struct ReceiverView: View {
             }
 
             if manager.isListening {
-                Text("Screen wake-lock active • Auto-reconnect enabled on \(MirrorProtocol.bonjourServiceType)")
+                Text("Screen wake-lock active • Ready for iPhone broadcast")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -57,16 +56,10 @@ struct ReceiverView: View {
                         Text(
                             manager.isAudioEnabled
                                 ? "ON: Streams lossless stereo iPhone audio (mixes cleanly with iPad music)."
-                                : "OFF: Silent map mode — iPad music (Spotify / Apple Music) plays at 100% untouched quality."
+                                : "OFF: Silent mode — iPad background music plays untouched."
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
-
-                        if manager.isListening && manager.isAudioEnabled && !manager.extensionAudioDebugText.isEmpty && Int(manager.audioPacketsPerSec.rounded()) == 0 {
-                            Text("Ext Audio: \(manager.extensionAudioDebugText)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
                     }
                 }
             }
@@ -75,11 +68,28 @@ struct ReceiverView: View {
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var networkInfoCard: some View {
+    private var connectionDetailsDisclosure: some View {
+        DisclosureGroup("Connection Details", isExpanded: $showConnectionDetails) {
+            VStack(spacing: 12) {
+                networkInfoSection
+                Divider()
+                clientsAndStatsSection
+                Divider()
+                logSection
+            }
+            .padding(.top, 10)
+        }
+        .font(.subheadline.bold())
+        .padding()
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var networkInfoSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Local IPv4 & Port")
-                    .font(.subheadline.bold())
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("Refresh IPs") {
                     manager.refreshLocalAddresses()
@@ -111,11 +121,9 @@ struct ReceiverView: View {
                 }
             }
         }
-        .padding()
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var clientsAndStatsCard: some View {
+    private var clientsAndStatsSection: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Connected Clients")
@@ -142,18 +150,17 @@ struct ReceiverView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("\(manager.receivedPacketCount)")
-                    .font(.title2.monospacedDigit().bold())
+                    .font(.title3.monospacedDigit().bold())
             }
         }
-        .padding()
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var logCard: some View {
+    private var logSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Received Log")
-                    .font(.subheadline.bold())
+                Text("Debug Log")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("Clear") {
                     manager.clearLogs()
@@ -162,11 +169,10 @@ struct ReceiverView: View {
             }
 
             if manager.logs.isEmpty {
-                Text("Start Broadcast on iPhone to automatically enter full-screen mirroring...")
+                Text("No events logged yet.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 8)
             } else {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(manager.logs) { entry in
@@ -182,14 +188,15 @@ struct ReceiverView: View {
                 }
             }
         }
-        .padding()
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
-/// Pure black full-screen H.264 + optional stereo audio receiver stage with car-ready HUD controls.
+/// Pure black full-screen H.264 + optional stereo audio receiver stage with auto-hiding car HUD.
 struct FullScreenVideoReceiverView: View {
     @ObservedObject var manager: ReceiverManager
+
+    @State private var showStats = false
+    @State private var hudAutoHideTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -206,9 +213,7 @@ struct FullScreenVideoReceiverView: View {
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    manager.isHUDVisible.toggle()
-                }
+                toggleHUD()
             }
 
             if manager.isHUDVisible {
@@ -224,11 +229,22 @@ struct FullScreenVideoReceiverView: View {
         }
         .statusBarHidden(!manager.isHUDVisible)
         .persistentSystemOverlays(manager.isHUDVisible ? .automatic : .hidden)
+        .onChange(of: manager.isHUDVisible) { visible in
+            if visible {
+                scheduleHUDAutoHide()
+            } else {
+                cancelHUDAutoHide()
+            }
+        }
+        .onDisappear {
+            cancelHUDAutoHide()
+        }
     }
 
     private var topHUDBar: some View {
         HStack(spacing: 12) {
             Button {
+                cancelHUDAutoHide()
                 manager.disconnectActiveVideoStream()
             } label: {
                 HStack(spacing: 6) {
@@ -244,27 +260,48 @@ struct FullScreenVideoReceiverView: View {
 
             Spacer()
 
-            HStack(spacing: 14) {
-                hudStat(title: "RES", value: manager.videoResolutionText)
-                hudDivider
-                hudStat(title: "FPS", value: String(format: "%.0f", manager.videoFPS))
-                hudDivider
-                hudStat(title: "BITRATE", value: String(format: "%.2f Mbps", manager.videoBitrateMbps))
-                hudDivider
-                hudStat(title: "AUD", value: manager.audioHUDValueText)
+            if showStats {
+                HStack(spacing: 14) {
+                    hudStat(title: "RES", value: manager.videoResolutionText)
+                    hudDivider
+                    hudStat(title: "FPS", value: String(format: "%.0f", manager.videoFPS))
+                    hudDivider
+                    hudStat(title: "BITRATE", value: String(format: "%.2f Mbps", manager.videoBitrateMbps))
+                    hudDivider
+                    hudStat(title: "AUD", value: manager.audioHUDValueText)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(.ultraThinMaterial, in: Capsule())
+                .environment(\.colorScheme, .dark)
+                .transition(.opacity)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .background(.ultraThinMaterial, in: Capsule())
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showStats.toggle()
+                }
+                scheduleHUDAutoHide()
+            } label: {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 40, height: 40)
+                    .background(
+                        showStats ? AnyShapeStyle(Color.blue.opacity(0.88)) : AnyShapeStyle(Material.ultraThinMaterial),
+                        in: Circle()
+                    )
+                    .foregroundStyle(.white)
+            }
             .environment(\.colorScheme, .dark)
+            .accessibilityLabel("Toggle Stats")
         }
     }
 
     private var bottomCarControlsDock: some View {
         HStack(spacing: 12) {
-            // 1. iPhone Audio ON / OFF Quick Toggle
             Button {
                 manager.isAudioEnabled.toggle()
+                scheduleHUDAutoHide()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: manager.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
@@ -280,9 +317,9 @@ struct FullScreenVideoReceiverView: View {
                 .foregroundStyle(.white)
             }
 
-            // 2. Manual Flip 180° Fallback Toggle
             Button {
                 manager.isFlipped180.toggle()
+                scheduleHUDAutoHide()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.triangle.2.circlepath")
@@ -298,9 +335,9 @@ struct FullScreenVideoReceiverView: View {
                 .foregroundStyle(.white)
             }
 
-            // 3. Fill / Fit Aspect Ratio Toggle
             Button {
                 manager.isAspectFill.toggle()
+                scheduleHUDAutoHide()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: manager.isAspectFill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -317,6 +354,28 @@ struct FullScreenVideoReceiverView: View {
             }
         }
         .environment(\.colorScheme, .dark)
+    }
+
+    private func toggleHUD() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            manager.isHUDVisible.toggle()
+        }
+    }
+
+    private func scheduleHUDAutoHide() {
+        cancelHUDAutoHide()
+        hudAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                manager.isHUDVisible = false
+            }
+        }
+    }
+
+    private func cancelHUDAutoHide() {
+        hudAutoHideTask?.cancel()
+        hudAutoHideTask = nil
     }
 
     private var hudDivider: some View {
