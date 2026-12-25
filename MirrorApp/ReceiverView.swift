@@ -244,6 +244,8 @@ struct FullScreenVideoReceiverView: View {
                 hudStat(title: "FPS", value: String(format: "%.0f", manager.videoFPS))
                 hudDivider
                 hudStat(title: "BITRATE", value: String(format: "%.2f Mbps", manager.videoBitrateMbps))
+                hudDivider
+                hudStat(title: "AUD", value: manager.audioHUDValueText)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 9)

@@ -8,17 +8,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private static let maxInFlightVideoPackets = 2
     private static let maxInFlightAudioPackets = 4
     private static let connectionAttemptTimeoutNs: UInt64 = 2_500_000_000 // 2.5s
+    private static let canonicalChannels: UInt32 = 2
+    private static let canonicalBitsPerChannel: UInt32 = 16
 
     private let networkQueue = DispatchQueue(label: "com.localmirror.broadcast.network", qos: .userInteractive)
     private let videoEncoder = VideoEncoder()
 
     private let stateLock = NSLock()
     private var isConnectionReady = false
-    private var isAudioEnabled = false // Defaults to false until iPad sends audioControl (type 6)
+    private var isAudioEnabled = false // Controlled by iPad audioControl (type 6)
     private var inFlightVideoPackets = 0
     private var inFlightAudioPackets = 0
-    private var lastSentAudioASBD: Data?
-    private var latestObservedASBD: Data?
+    private var lastSentAudioConfig: MirrorAudioConfig?
+    private var latestObservedAudioConfig: MirrorAudioConfig?
     private var connectionGeneration: UInt64 = 0
 
     private var browser: NWBrowser?
@@ -34,8 +36,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         stateLock.lock()
         isAudioEnabled = false
-        lastSentAudioASBD = nil
-        latestObservedASBD = nil
+        lastSentAudioConfig = nil
+        latestObservedAudioConfig = nil
         inFlightVideoPackets = 0
         inFlightAudioPackets = 0
         isConnectionReady = false
@@ -76,10 +78,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             autoreleasepool {
                 handleAudioAppSampleBuffer(sampleBuffer)
             }
-        case .audioMic:
-            // Ignore microphone audio so iOS never degrades system audio quality.
-            break
-        @unknown default:
+        default:
             break
         }
     }
@@ -164,7 +163,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         stateLock.unlock()
     }
 
-    // MARK: - Audio Capture & Backpressure
+    // MARK: - ReplayKit App Audio Extraction -> Canonical Interleaved Int16 LE Stereo
 
     private func handleAudioAppSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         stateLock.lock()
@@ -173,89 +172,231 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let audioInFlight = inFlightAudioPackets
         stateLock.unlock()
 
-        // Zero overhead when audio is disabled or disconnected; drop if >= 4 packets in flight.
+        // Zero CPU/RAM/network overhead when disabled or disconnected; strict <4 packet backpressure.
         guard ready, audioEnabled, audioInFlight < Self.maxInFlightAudioPackets else {
             return
         }
 
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc),
-              let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
             return
         }
 
-        let pcmLength = CMBlockBufferGetDataLength(blockBuffer)
-        guard pcmLength > 0, UInt32(pcmLength) <= MirrorProtocol.maxPayloadLength else {
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mSampleRate >= 8_000,
+              asbd.mSampleRate <= 192_000,
+              asbd.mChannelsPerFrame >= 1,
+              (asbd.mBitsPerChannel == 16 || asbd.mBitsPerChannel == 32) else {
             return
         }
+
+        let totalSamplesInBuffer = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard totalSamplesInBuffer > 0 else { return }
 
         let ptsTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let ptsMicros: Int64
+        let ptsUs: Int64
         if ptsTime.isNumeric {
-            ptsMicros = Int64(CMTimeGetSeconds(ptsTime) * 1_000_000.0)
+            ptsUs = Int64(CMTimeGetSeconds(ptsTime) * 1_000_000.0)
         } else {
-            ptsMicros = MirrorProtocol.currentTimestampMicroseconds()
+            ptsUs = MirrorProtocol.currentTimestampMicroseconds()
         }
 
-        let asbdSize = MemoryLayout<AudioStreamBasicDescription>.size
-        let asbdData = Data(bytes: asbdPtr, count: asbdSize)
+        let sampleRateU32 = UInt32(asbd.mSampleRate.rounded())
+        let audioConfig = MirrorAudioConfig(
+            sampleRate: sampleRateU32,
+            channels: Self.canonicalChannels,
+            bitsPerChannel: Self.canonicalBitsPerChannel
+        )
 
-        stateLock.lock()
-        guard isConnectionReady, isAudioEnabled, inFlightAudioPackets < Self.maxInFlightAudioPackets else {
-            stateLock.unlock()
-            return
-        }
-        latestObservedASBD = asbdData
-        let shouldPrependConfig = (lastSentAudioASBD != asbdData)
-        if shouldPrependConfig {
-            lastSentAudioASBD = asbdData
-        }
-        inFlightAudioPackets += 1
-        let generation = connectionGeneration
-        stateLock.unlock()
+        // Stack-allocate variable-length AudioBufferList storage (supports up to 8 planar buffers).
+        let maxBuffers = 8
+        let ablByteCapacity = MemoryLayout<AudioBufferList>.size + (maxBuffers - 1) * MemoryLayout<AudioBuffer>.stride
 
-        let configPacketSize = shouldPrependConfig ? (MirrorProtocol.headerSize + asbdData.count) : 0
-        let pcmPacketSize = MirrorProtocol.headerSize + pcmLength
-        var wireData = Data(count: configPacketSize + pcmPacketSize)
+        var wirePacket: Data?
+        var reservedGeneration: UInt64?
 
-        let copyStatus: OSStatus = wireData.withUnsafeMutableBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return -1 }
-            var offset = 0
-
-            if shouldPrependConfig {
-                MirrorProtocol.writeHeader(
-                    type: .audioConfig,
-                    pts: ptsMicros,
-                    payloadLength: UInt32(asbdData.count),
-                    to: base
-                )
-                offset += MirrorProtocol.headerSize
-                asbdData.copyBytes(
-                    to: base.advanced(by: offset).assumingMemoryBound(to: UInt8.self),
-                    count: asbdData.count
-                )
-                offset += asbdData.count
+        withUnsafeTemporaryAllocation(byteCount: ablByteCapacity, alignment: MemoryLayout<AudioBufferList>.alignment) { rawABL in
+            guard let ablPtr = rawABL.baseAddress?.assumingMemoryBound(to: AudioBufferList.self) else {
+                return
             }
 
-            MirrorProtocol.writeHeader(
-                type: .audioPCM,
-                pts: ptsMicros,
-                payloadLength: UInt32(pcmLength),
-                to: base.advanced(by: offset)
+            var retainedBlockBuffer: CMBlockBuffer?
+            let ablStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sampleBuffer,
+                bufferListSizeNeededOut: nil,
+                bufferListOut: ablPtr,
+                bufferListSize: ablByteCapacity,
+                blockBufferAllocator: kCFAllocatorDefault,
+                blockBufferMemoryAllocator: kCFAllocatorDefault,
+                flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
+                blockBufferOut: &retainedBlockBuffer
             )
-            offset += MirrorProtocol.headerSize
 
-            return CMBlockBufferCopyDataBytes(
-                blockBuffer,
-                atOffset: 0,
-                dataLength: pcmLength,
-                destination: base.advanced(by: offset)
-            )
+            guard ablStatus == noErr, retainedBlockBuffer != nil else {
+                return
+            }
+
+            withExtendedLifetime(retainedBlockBuffer) {
+                let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+                guard !abl.isEmpty, let firstData = abl[0].mData else { return }
+
+                let flags = asbd.mFormatFlags
+                let isFloat = (flags & kAudioFormatFlagIsFloat) != 0
+                let isBigEndian = (flags & kAudioFormatFlagIsBigEndian) != 0
+                let isPlanar = (flags & kAudioFormatFlagIsNonInterleaved) != 0 || abl.count > 1
+                let bitsPerComponent = Int(asbd.mBitsPerChannel)
+                let bytesPerComponent = bitsPerComponent / 8
+                let sourceChannels = Int(asbd.mChannelsPerFrame)
+
+                let frameCount: Int
+                let interleavedFrameStride: Int
+
+                if isPlanar {
+                    interleavedFrameStride = bytesPerComponent
+                    let buf0Frames = Int(abl[0].mDataByteSize) / bytesPerComponent
+                    if abl.count >= 2 {
+                        let buf1Frames = Int(abl[1].mDataByteSize) / bytesPerComponent
+                        frameCount = min(totalSamplesInBuffer, min(buf0Frames, buf1Frames))
+                    } else {
+                        frameCount = min(totalSamplesInBuffer, buf0Frames)
+                    }
+                } else {
+                    let computedStride = bytesPerComponent * sourceChannels
+                    interleavedFrameStride = max(Int(asbd.mBytesPerFrame), computedStride)
+                    guard interleavedFrameStride > 0 else { return }
+                    let availableFrames = Int(abl[0].mDataByteSize) / interleavedFrameStride
+                    frameCount = min(totalSamplesInBuffer, availableFrames)
+                }
+
+                // Canonical output: Interleaved Stereo (2ch) * Int16 (2 bytes) = 4 bytes per frame
+                let outPCMByteCount = frameCount * 4
+                guard frameCount > 0,
+                      outPCMByteCount > 0,
+                      UInt32(outPCMByteCount) <= MirrorProtocol.maxPayloadLength else {
+                    return
+                }
+
+                stateLock.lock()
+                guard isConnectionReady, isAudioEnabled, inFlightAudioPackets < Self.maxInFlightAudioPackets else {
+                    stateLock.unlock()
+                    return
+                }
+                latestObservedAudioConfig = audioConfig
+                let shouldPrependConfig = (lastSentAudioConfig != audioConfig)
+                if shouldPrependConfig {
+                    lastSentAudioConfig = audioConfig
+                }
+                inFlightAudioPackets += 1
+                let generation = connectionGeneration
+                stateLock.unlock()
+
+                reservedGeneration = generation
+
+                let configPayload = shouldPrependConfig ? audioConfig.serializePayload() : nil
+                let configPacketSize = configPayload.map { MirrorProtocol.headerSize + $0.count } ?? 0
+                let pcmPacketSize = MirrorProtocol.headerSize + outPCMByteCount
+
+                var outData = Data(count: configPacketSize + pcmPacketSize)
+                outData.withUnsafeMutableBytes { outRaw in
+                    guard let outBase = outRaw.baseAddress else { return }
+                    var offset = 0
+
+                    if let configPayload {
+                        MirrorProtocol.writeHeader(
+                            type: .audioConfig,
+                            pts: ptsUs,
+                            payloadLength: UInt32(configPayload.count),
+                            to: outBase
+                        )
+                        offset += MirrorProtocol.headerSize
+                        configPayload.copyBytes(
+                            to: outBase.advanced(by: offset).assumingMemoryBound(to: UInt8.self),
+                            count: configPayload.count
+                        )
+                        offset += configPayload.count
+                    }
+
+                    MirrorProtocol.writeHeader(
+                        type: .audioPCM,
+                        pts: ptsUs,
+                        payloadLength: UInt32(outPCMByteCount),
+                        to: outBase.advanced(by: offset)
+                    )
+                    offset += MirrorProtocol.headerSize
+
+                    let dst = outBase.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+                    let leftSrc = firstData.assumingMemoryBound(to: UInt8.self)
+                    let rightPlanarSrc: UnsafePointer<UInt8>? = (isPlanar && abl.count >= 2 && abl[1].mData != nil)
+                        ? UnsafePointer(abl[1].mData!.assumingMemoryBound(to: UInt8.self))
+                        : nil
+
+                    var dstOffset = 0
+                    for f in 0..<frameCount {
+                        let leftSample: Int16
+                        let rightSample: Int16
+
+                        if isPlanar {
+                            let sampleByteOffset = f * bytesPerComponent
+                            leftSample = Self.decodeToInt16(
+                                from: leftSrc,
+                                offset: sampleByteOffset,
+                                bits: bitsPerComponent,
+                                isFloat: isFloat,
+                                isBigEndian: isBigEndian
+                            )
+                            if let rightPlanarSrc {
+                                rightSample = Self.decodeToInt16(
+                                    from: rightPlanarSrc,
+                                    offset: sampleByteOffset,
+                                    bits: bitsPerComponent,
+                                    isFloat: isFloat,
+                                    isBigEndian: isBigEndian
+                                )
+                            } else {
+                                rightSample = leftSample
+                            }
+                        } else {
+                            let frameOffset = f * interleavedFrameStride
+                            leftSample = Self.decodeToInt16(
+                                from: leftSrc,
+                                offset: frameOffset,
+                                bits: bitsPerComponent,
+                                isFloat: isFloat,
+                                isBigEndian: isBigEndian
+                            )
+                            if sourceChannels >= 2 {
+                                rightSample = Self.decodeToInt16(
+                                    from: leftSrc,
+                                    offset: frameOffset + bytesPerComponent,
+                                    bits: bitsPerComponent,
+                                    isFloat: isFloat,
+                                    isBigEndian: isBigEndian
+                                )
+                            } else {
+                                rightSample = leftSample
+                            }
+                        }
+
+                        let lBits = UInt16(bitPattern: leftSample)
+                        let rBits = UInt16(bitPattern: rightSample)
+                        dst[dstOffset] = UInt8(lBits & 0xFF)
+                        dst[dstOffset + 1] = UInt8((lBits >> 8) & 0xFF)
+                        dst[dstOffset + 2] = UInt8(rBits & 0xFF)
+                        dst[dstOffset + 3] = UInt8((rBits >> 8) & 0xFF)
+                        dstOffset += 4
+                    }
+                }
+
+                wirePacket = outData
+            }
         }
 
-        guard copyStatus == kCMBlockBufferNoErr else {
-            decrementAudioInFlight(forGeneration: generation)
+        guard let wireData = wirePacket, let generation = reservedGeneration else {
+            if let generation = reservedGeneration {
+                decrementAudioInFlight(forGeneration: generation)
+            }
             return
         }
 
@@ -279,6 +420,51 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
+    @inline(__always)
+    private static func decodeToInt16(
+        from ptr: UnsafePointer<UInt8>,
+        offset: Int,
+        bits: Int,
+        isFloat: Bool,
+        isBigEndian: Bool
+    ) -> Int16 {
+        if !isFloat && bits == 16 {
+            let word: UInt16
+            if isBigEndian {
+                word = (UInt16(ptr[offset]) << 8) | UInt16(ptr[offset + 1])
+            } else {
+                word = UInt16(ptr[offset]) | (UInt16(ptr[offset + 1]) << 8)
+            }
+            return Int16(bitPattern: word)
+        } else if isFloat && bits == 32 {
+            let raw: UInt32
+            if isBigEndian {
+                raw = (UInt32(ptr[offset]) << 24)
+                    | (UInt32(ptr[offset + 1]) << 16)
+                    | (UInt32(ptr[offset + 2]) << 8)
+                    | UInt32(ptr[offset + 3])
+            } else {
+                raw = UInt32(ptr[offset])
+                    | (UInt32(ptr[offset + 1]) << 8)
+                    | (UInt32(ptr[offset + 2]) << 16)
+                    | (UInt32(ptr[offset + 3]) << 24)
+            }
+            let sample = Float(bitPattern: raw)
+            guard sample.isFinite else { return 0 }
+            let clamped = max(-1.0, min(1.0, sample))
+            return Int16((clamped * 32767.0).rounded())
+        } else if !isFloat && bits == 32 {
+            let topWord: UInt16
+            if isBigEndian {
+                topWord = (UInt16(ptr[offset]) << 8) | UInt16(ptr[offset + 1])
+            } else {
+                topWord = UInt16(ptr[offset + 2]) | (UInt16(ptr[offset + 3]) << 8)
+            }
+            return Int16(bitPattern: topWord)
+        }
+        return 0
+    }
+
     private func decrementAudioInFlight(forGeneration generation: UInt64) {
         stateLock.lock()
         if connectionGeneration == generation {
@@ -292,7 +478,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         connectionGeneration &+= 1
         inFlightVideoPackets = 0
         inFlightAudioPackets = 0
-        lastSentAudioASBD = nil
+        lastSentAudioConfig = nil
         isConnectionReady = ready
         stateLock.unlock()
     }
@@ -369,7 +555,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if !ready {
                 let elapsedNs = DispatchTime.now().uptimeNanoseconds &- connectionAttemptStartNs
                 if elapsedNs >= Self.connectionAttemptTimeoutNs {
-                    // Connection attempt timed out (e.g. iPad suspended in background); reset and refresh browser.
                     resetActiveConnection()
                     startBrowser()
                 }
@@ -398,10 +583,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
             switch state {
             case .ready:
                 self.markConnectionState(ready: true)
+                // Arm TCP receive loop immediately upon .ready so audioControl (type 6) is processed right away.
+                self.receiveNext(on: newConnection)
                 self.videoEncoder.requestKeyframe()
                 self.resendCachedAudioConfigIfEnabled(on: newConnection)
                 self.startHeartbeatTimer(on: newConnection)
-                self.receiveNext(on: newConnection)
             case .failed, .cancelled:
                 self.resetActiveConnection()
             default:
@@ -415,17 +601,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func resendCachedAudioConfigIfEnabled(on targetConnection: NWConnection) {
         stateLock.lock()
         let audioOn = isAudioEnabled
-        let cachedASBD = latestObservedASBD
-        if audioOn, let cachedASBD {
-            lastSentAudioASBD = cachedASBD
+        let cachedConfig = latestObservedAudioConfig
+        if audioOn, let cachedConfig {
+            lastSentAudioConfig = cachedConfig
         }
         stateLock.unlock()
 
-        if audioOn, let cachedASBD {
+        if audioOn, let cachedConfig {
             let packet = MirrorPacket(
                 type: .audioConfig,
                 pts: MirrorProtocol.currentTimestampMicroseconds(),
-                payload: cachedASBD
+                payload: cachedConfig.serializePayload()
             )
             targetConnection.send(content: packet.serialize(), completion: .contentProcessed { _ in })
         }
@@ -490,7 +676,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
 
             if isComplete || error != nil {
-                // Never stop broadcast on remote close or reset; 1s reconnect loop will reconnect when iPad returns.
                 self.resetActiveConnection()
                 return
             }
@@ -508,8 +693,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         case .audioControl:
             let enabled = (packet.payload.first ?? 0) != 0
             stateLock.lock()
+            let changed = (isAudioEnabled != enabled)
             isAudioEnabled = enabled
-            lastSentAudioASBD = nil
+            if changed {
+                lastSentAudioConfig = nil
+            }
             stateLock.unlock()
 
             if enabled {
@@ -531,8 +719,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         stateLock.lock()
         isAudioEnabled = false
-        lastSentAudioASBD = nil
-        latestObservedASBD = nil
+        lastSentAudioConfig = nil
+        latestObservedAudioConfig = nil
         stateLock.unlock()
     }
 }

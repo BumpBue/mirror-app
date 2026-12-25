@@ -174,6 +174,60 @@ public struct MirrorVideoConfig: Equatable {
     }
 }
 
+/// Payload framing for `audioConfig` (`type = 3`):
+/// 12 bytes big-endian describing canonical Interleaved Little-Endian Signed Int16 LPCM:
+/// - Bytes 0..3:  `sampleRate: UInt32` (e.g. 44100 or 48000)
+/// - Bytes 4..7:  `channels: UInt32` (stereo = 2)
+/// - Bytes 8..11: `bitsPerChannel: UInt32` (16)
+public struct MirrorAudioConfig: Equatable {
+    public static let payloadSize = 12
+
+    public let sampleRate: UInt32
+    public let channels: UInt32
+    public let bitsPerChannel: UInt32
+
+    public init(sampleRate: UInt32, channels: UInt32, bitsPerChannel: UInt32) {
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.bitsPerChannel = bitsPerChannel
+    }
+
+    public func serializePayload() -> Data {
+        var data = Data(count: Self.payloadSize)
+        data.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            ptr[0] = UInt8((sampleRate >> 24) & 0xFF)
+            ptr[1] = UInt8((sampleRate >> 16) & 0xFF)
+            ptr[2] = UInt8((sampleRate >> 8) & 0xFF)
+            ptr[3] = UInt8(sampleRate & 0xFF)
+
+            ptr[4] = UInt8((channels >> 24) & 0xFF)
+            ptr[5] = UInt8((channels >> 16) & 0xFF)
+            ptr[6] = UInt8((channels >> 8) & 0xFF)
+            ptr[7] = UInt8(channels & 0xFF)
+
+            ptr[8] = UInt8((bitsPerChannel >> 24) & 0xFF)
+            ptr[9] = UInt8((bitsPerChannel >> 16) & 0xFF)
+            ptr[10] = UInt8((bitsPerChannel >> 8) & 0xFF)
+            ptr[11] = UInt8(bitsPerChannel & 0xFF)
+        }
+        return data
+    }
+
+    public static func parse(from payload: Data) -> MirrorAudioConfig? {
+        return payload.withUnsafeBytes { raw in
+            guard raw.count >= Self.payloadSize else { return nil }
+            let sr = (UInt32(raw[0]) << 24) | (UInt32(raw[1]) << 16) | (UInt32(raw[2]) << 8) | UInt32(raw[3])
+            let ch = (UInt32(raw[4]) << 24) | (UInt32(raw[5]) << 16) | (UInt32(raw[6]) << 8) | UInt32(raw[7])
+            let bits = (UInt32(raw[8]) << 24) | (UInt32(raw[9]) << 16) | (UInt32(raw[10]) << 8) | UInt32(raw[11])
+            guard sr >= 8_000, sr <= 192_000, (ch == 1 || ch == 2), bits == 16 else {
+                return nil
+            }
+            return MirrorAudioConfig(sampleRate: sr, channels: ch, bitsPerChannel: bits)
+        }
+    }
+}
+
 /// Accumulates arbitrary TCP stream chunks and extracts complete MirrorPackets.
 /// Safely handles partial headers, partial payloads, and coalesced packets.
 public struct MirrorPacketParser {

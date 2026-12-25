@@ -20,17 +20,27 @@ private final class ReceiverSessionStore {
     var hasEnteredVideoMode = false
     var isAudioEnabled = false
 
-    // Rolling throughput & frame counters (exclusively mutated on networkQueue)
+    // Rolling throughput, video & audio counters (exclusively mutated on networkQueue)
     var framesInWindow = 0
     var bytesInWindow = 0
     var packetsInWindow = 0
+    var audioPacketsInWindow = 0
+    var audioPacketsSinceLastRetry = 0
+    var lastAudioControlRetryNs: UInt64 = 0
+    var hasReceivedAudioInSession = false
+    var activeAudioSampleRate: UInt32 = 0
     var windowStartUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
 
-    func resetVideoMetrics() {
+    func resetStreamMetrics() {
         hasEnteredVideoMode = false
         framesInWindow = 0
         bytesInWindow = 0
         packetsInWindow = 0
+        audioPacketsInWindow = 0
+        audioPacketsSinceLastRetry = 0
+        lastAudioControlRetryNs = 0
+        hasReceivedAudioInSession = false
+        activeAudioSampleRate = 0
         windowStartUptimeNs = DispatchTime.now().uptimeNanoseconds
     }
 }
@@ -49,6 +59,7 @@ private final class NotificationObserverBag {
 final class ReceiverManager: ObservableObject {
     private static let audioEnabledDefaultsKey = "com.localmirror.receiver.iphoneAudioEnabled"
     private static let aspectFillDefaultsKey = "com.localmirror.receiver.aspectFill"
+    private static let audioControlRetryIntervalNs: UInt64 = 2_000_000_000 // 2.0s
 
     @Published private(set) var isListening = false
     @Published private(set) var statusText = "Stopped"
@@ -68,6 +79,11 @@ final class ReceiverManager: ObservableObject {
     @Published private(set) var videoBitrateMbps: Double = 0
     @Published var isFlipped180 = false
 
+    // Live Audio Telemetry State
+    @Published private(set) var audioSampleRate: UInt32 = 0
+    @Published private(set) var audioPacketsPerSec: Double = 0
+    @Published private(set) var hasReceivedAudioPackets = false
+
     @Published var isAspectFill: Bool {
         didSet {
             UserDefaults.standard.set(isAspectFill, forKey: Self.aspectFillDefaultsKey)
@@ -81,6 +97,13 @@ final class ReceiverManager: ObservableObject {
             UserDefaults.standard.set(isAudioEnabled, forKey: Self.audioEnabledDefaultsKey)
             applyAudioToggleChange(isAudioEnabled)
         }
+    }
+
+    var audioHUDValueText: String {
+        guard isAudioEnabled else { return "OFF" }
+        guard hasReceivedAudioPackets, audioSampleRate > 0 else { return "WAIT" }
+        let khz = Double(audioSampleRate) / 1000.0
+        return String(format: "%.1fk • %d/s", khz, Int(audioPacketsPerSec.rounded()))
     }
 
     let videoDecoder = VideoStreamDecoder()
@@ -101,7 +124,7 @@ final class ReceiverManager: ObservableObject {
         self.isAspectFill = savedFill
         self.sessionStore.isAudioEnabled = savedAudio
 
-        // Do NOT activate AVAudioSession on launch; only sync disabled state cleanly.
+        // Do NOT activate AVAudioSession on launch; keep iPad audio completely untouched.
         if !savedAudio {
             audioPlayer.setEnabled(false, listenerActive: false)
         }
@@ -155,7 +178,7 @@ final class ReceiverManager: ObservableObject {
             let allSessions = store.sessions.values
             store.sessions.removeAll()
             store.activeVideoSessionID = nil
-            store.resetVideoMetrics()
+            store.resetStreamMetrics()
             decoder.resetParserState()
             for session in allSessions {
                 session.connection.cancel()
@@ -165,7 +188,7 @@ final class ReceiverManager: ObservableObject {
         appendLog("Listener stopped.")
     }
 
-    /// Disconnects from the HUD and returns cleanly to the Receiver screen without triggering an unwanted auto-pop-back.
+    /// Disconnects from the HUD and returns cleanly to the Receiver screen.
     func disconnectActiveVideoStream() {
         appendLog("Disconnected from HUD.")
         stopListening()
@@ -241,6 +264,9 @@ final class ReceiverManager: ObservableObject {
         let audioByte: UInt8 = isAudioEnabled ? 1 : 0
         let store = sessionStore
         networkQueue.async {
+            store.audioPacketsSinceLastRetry = 0
+            store.lastAudioControlRetryNs = DispatchTime.now().uptimeNanoseconds
+
             let now = MirrorProtocol.currentTimestampMicroseconds()
             let keyframeReq = MirrorPacket(type: .requestKeyframe, pts: now, payload: Data()).serialize()
             let audioCtrl = MirrorPacket(type: .audioControl, pts: now, payload: Data([audioByte])).serialize()
@@ -257,10 +283,22 @@ final class ReceiverManager: ObservableObject {
     private func applyAudioToggleChange(_ enabled: Bool) {
         audioPlayer.setEnabled(enabled, listenerActive: shouldBeListening)
 
+        if !enabled {
+            audioPacketsPerSec = 0
+            hasReceivedAudioPackets = false
+        }
+
         let store = sessionStore
         let audioByte: UInt8 = enabled ? 1 : 0
         networkQueue.async {
             store.isAudioEnabled = enabled
+            store.audioPacketsSinceLastRetry = 0
+            store.lastAudioControlRetryNs = DispatchTime.now().uptimeNanoseconds
+            if !enabled {
+                store.audioPacketsInWindow = 0
+                store.hasReceivedAudioInSession = false
+            }
+
             let packet = MirrorPacket(
                 type: .audioControl,
                 pts: MirrorProtocol.currentTimestampMicroseconds(),
@@ -384,17 +422,21 @@ final class ReceiverManager: ObservableObject {
             guard let self else { return }
             switch state {
             case .ready:
-                // Immediately inform client of current iPhone Audio preference & request fresh IDR keyframe.
+                // Start receive loop and immediately send current audioControl state to the client.
+                self.receiveNext(on: session)
+
                 let audioByte: UInt8 = self.sessionStore.isAudioEnabled ? 1 : 0
+                self.sessionStore.audioPacketsSinceLastRetry = 0
+                self.sessionStore.lastAudioControlRetryNs = DispatchTime.now().uptimeNanoseconds
+
                 let now = MirrorProtocol.currentTimestampMicroseconds()
                 let audioCtrl = MirrorPacket(type: .audioControl, pts: now, payload: Data([audioByte])).serialize()
                 connection.send(content: audioCtrl, completion: .contentProcessed { _ in })
 
                 Task { @MainActor in
                     self.updateConnectedClients(adding: session.endpointDescription)
-                    self.appendLog("Client connected: \(session.endpointDescription)")
+                    self.appendLog("Client connected: \(session.endpointDescription) (sent audioControl=\(audioByte))")
                 }
-                self.receiveNext(on: session)
             case .failed(let error):
                 Task { @MainActor in
                     self.appendLog("Client error (\(session.endpointDescription)): \(error.localizedDescription)")
@@ -496,6 +538,20 @@ final class ReceiverManager: ObservableObject {
             sessionStore.bytesInWindow += wireBytes
             sessionStore.packetsInWindow += 1
 
+            // Auto-retry audioControl = [1] every 2s while Audio is ON and video arrives with 0 audio packets.
+            if sessionStore.isAudioEnabled && sessionStore.audioPacketsSinceLastRetry == 0 {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs &- sessionStore.lastAudioControlRetryNs >= Self.audioControlRetryIntervalNs {
+                    sessionStore.lastAudioControlRetryNs = nowNs
+                    let retryCtrl = MirrorPacket(
+                        type: .audioControl,
+                        pts: MirrorProtocol.currentTimestampMicroseconds(),
+                        payload: Data([1])
+                    ).serialize()
+                    session.connection.send(content: retryCtrl, completion: .contentProcessed { _ in })
+                }
+            }
+
             let enqueued = videoDecoder.handleVideoFrame(avccPayload: packet.payload, ptsMicros: packet.pts)
             if enqueued {
                 sessionStore.framesInWindow += 1
@@ -513,11 +569,24 @@ final class ReceiverManager: ObservableObject {
         case .audioConfig:
             sessionStore.bytesInWindow += MirrorProtocol.headerSize + packet.payload.count
             sessionStore.packetsInWindow += 1
-            audioPlayer.handleAudioConfigPayload(packet.payload)
+            if let config = audioPlayer.handleAudioConfigPayload(packet.payload) {
+                let previousRate = sessionStore.activeAudioSampleRate
+                sessionStore.activeAudioSampleRate = config.sampleRate
+                if previousRate != config.sampleRate {
+                    Task { @MainActor in
+                        self.audioSampleRate = config.sampleRate
+                        self.appendLog("Audio config: \(config.sampleRate) Hz • \(config.channels)ch • \(config.bitsPerChannel)-bit PCM")
+                    }
+                }
+            }
 
         case .audioPCM:
             sessionStore.bytesInWindow += MirrorProtocol.headerSize + packet.payload.count
             sessionStore.packetsInWindow += 1
+            sessionStore.audioPacketsInWindow += 1
+            sessionStore.audioPacketsSinceLastRetry += 1
+            sessionStore.hasReceivedAudioInSession = true
+
             if sessionStore.isAudioEnabled {
                 audioPlayer.handleAudioPCMPayload(packet.payload)
             }
@@ -535,10 +604,20 @@ final class ReceiverManager: ObservableObject {
         if sessionStore.activeVideoSessionID != session.id {
             if sessionStore.activeVideoSessionID != nil {
                 videoDecoder.resetParserState()
-                sessionStore.resetVideoMetrics()
+                sessionStore.resetStreamMetrics()
                 audioPlayer.flushAndResync()
             }
             sessionStore.activeVideoSessionID = session.id
+            sessionStore.lastAudioControlRetryNs = DispatchTime.now().uptimeNanoseconds
+
+            // Also send audioControl directly onto the adopted streaming session immediately.
+            let audioByte: UInt8 = sessionStore.isAudioEnabled ? 1 : 0
+            let ctrl = MirrorPacket(
+                type: .audioControl,
+                pts: MirrorProtocol.currentTimestampMicroseconds(),
+                payload: Data([audioByte])
+            ).serialize()
+            session.connection.send(content: ctrl, completion: .contentProcessed { _ in })
         }
     }
 
@@ -550,17 +629,30 @@ final class ReceiverManager: ObservableObject {
         let elapsedSec = Double(elapsedNs) / 1_000_000_000.0
         let fps = Double(sessionStore.framesInWindow) / elapsedSec
         let mbps = (Double(sessionStore.bytesInWindow) * 8.0) / (elapsedSec * 1_000_000.0)
+        let audioRatePerSec = Double(sessionStore.audioPacketsInWindow) / elapsedSec
         let packetDelta = sessionStore.packetsInWindow
+        let hasRxAudio = sessionStore.hasReceivedAudioInSession
+        let sampleRate = sessionStore.activeAudioSampleRate
+
+        if sessionStore.audioPacketsInWindow == 0 {
+            sessionStore.audioPacketsSinceLastRetry = 0
+        }
 
         sessionStore.framesInWindow = 0
         sessionStore.bytesInWindow = 0
         sessionStore.packetsInWindow = 0
+        sessionStore.audioPacketsInWindow = 0
         sessionStore.windowStartUptimeNs = nowNs
 
         Task { @MainActor in
             self.receivedPacketCount += packetDelta
             self.videoFPS = fps
             self.videoBitrateMbps = mbps
+            self.audioPacketsPerSec = audioRatePerSec
+            self.hasReceivedAudioPackets = hasRxAudio
+            if sampleRate > 0 && self.audioSampleRate != sampleRate {
+                self.audioSampleRate = sampleRate
+            }
         }
     }
 
@@ -569,7 +661,7 @@ final class ReceiverManager: ObservableObject {
         let wasActiveVideo = (sessionStore.activeVideoSessionID == session.id)
         if wasActiveVideo {
             sessionStore.activeVideoSessionID = nil
-            sessionStore.resetVideoMetrics()
+            sessionStore.resetStreamMetrics()
             videoDecoder.resetParserState()
         }
 
@@ -609,6 +701,9 @@ final class ReceiverManager: ObservableObject {
         videoBitrateMbps = 0
         videoResolutionText = "--"
         videoOrientation = 1
+        audioSampleRate = 0
+        audioPacketsPerSec = 0
+        hasReceivedAudioPackets = false
         videoDecoder.flushAndReset()
         audioPlayer.resetForStreamEnd(keepSessionIfEnabledAndListening: keepAudioSession)
         UIApplication.shared.isIdleTimerDisabled = shouldBeListening

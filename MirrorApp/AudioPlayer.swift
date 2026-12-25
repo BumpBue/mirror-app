@@ -1,60 +1,53 @@
 import AVFoundation
-import AudioToolbox
-import CoreMedia
 import Foundation
 
-/// Low-latency lossless stereo LPCM playback engine backed by `AVSampleBufferAudioRenderer`
-/// and `AVSampleBufferRenderSynchronizer`.
+/// Real-time lossless stereo LPCM playback engine powered by `AVAudioEngine` and `AVAudioPlayerNode`.
 ///
-/// Designed for car use:
-/// - Never activates or touches `AVAudioSession` while disabled so iPad music apps play undisturbed.
-/// - Uses `.playback` with `[.mixWithOthers]` (never `.voiceChat` or `.duckOthers`) when enabled.
-/// - Converts ReplayKit 16-bit Big-Endian (and optional planar) LPCM to native Little-Endian packed LPCM.
-/// - Automatically flushes and resyncs if buffered latency exceeds 150 ms or after a silence gap.
+/// Car-friendly audio behavior:
+/// - Does not start `AVAudioEngine` or activate `AVAudioSession` while disabled, keeping iPad music untouched.
+/// - Uses `.playback` with `[.mixWithOthers]` when enabled so iPhone stereo audio and iPad music play together cleanly.
+/// - Schedules Float32 non-interleaved `AVAudioPCMBuffer`s converted from canonical Interleaved Int16 LE packets.
+/// - Caps queued buffers (`pendingBuffers < 6`) to keep latency under ~80 ms without clock drift.
 final class AudioPlayer {
-    private static let initialJitterBufferSeconds: Double = 0.035 // 35 ms cushion
-    private static let maxBufferedLatencySeconds: Double = 0.150  // 150 ms drift ceiling
-    private static let underrunThresholdSeconds: Double = -0.020  // Resync after silence gap
+    private static let maxPendingBuffers = 6
 
-    private let audioQueue = DispatchQueue(label: "com.localmirror.receiver.audioplayer", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "com.localmirror.receiver.audioengine", qos: .userInteractive)
 
-    private var synchronizer: AVSampleBufferRenderSynchronizer
-    private var audioRenderer: AVSampleBufferAudioRenderer
+    private let pendingLock = NSLock()
+    private var pendingBuffers = 0
+    private var scheduleGeneration: UInt64 = 0
+
+    private var engine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
 
     private var isEnabled = false
     private var hasActivatedAudioSession = false
+    private var isGraphConnected = false
 
-    private var rawIncomingASBDData: Data?
-    private var audioFormatDescription: CMAudioFormatDescription?
-    private var playbackASBD = AudioStreamBasicDescription()
-    private var sourceIsBigEndian16 = false
-    private var sourceIsNonInterleaved = false
-    private var sourceBitsPerChannel: UInt32 = 16
-    private var sourceChannels: UInt32 = 2
+    private var activeConfig: MirrorAudioConfig?
+    private var activeFormat: AVAudioFormat?
 
-    private var isClockRunning = false
-    private var sampleCursor: Int64 = 0
-    private var scratchPCM: [UInt8] = []
-
-    private var routeChangeObserver: NSObjectProtocol?
+    private var engineConfigObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
 
     init() {
-        let sync = AVSampleBufferRenderSynchronizer()
-        let renderer = AVSampleBufferAudioRenderer()
-        renderer.volume = 1.0
-        renderer.isMuted = false
-        sync.addRenderer(renderer)
+        engine.attach(playerNode)
 
-        self.synchronizer = sync
-        self.audioRenderer = renderer
-
-        routeChangeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.flushAndResync()
+            self?.handleEngineConfigurationChange()
+        }
+
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            self?.handleAudioSessionInterruption(notification)
         }
 
         mediaResetObserver = NotificationCenter.default.addObserver(
@@ -62,20 +55,23 @@ final class AudioPlayer {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.rebuildRendererAfterMediaReset()
+            self?.handleMediaServicesReset()
         }
     }
 
     deinit {
-        if let routeChangeObserver {
-            NotificationCenter.default.removeObserver(routeChangeObserver)
+        if let engineConfigObserver {
+            NotificationCenter.default.removeObserver(engineConfigObserver)
+        }
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
         }
         if let mediaResetObserver {
             NotificationCenter.default.removeObserver(mediaResetObserver)
         }
     }
 
-    /// Updates audio playback enablement and manages `AVAudioSession` cleanly without interrupting iPad music.
+    /// Enables or disables iPhone audio playback and manages `AVAudioSession` cleanly.
     func setEnabled(_ enabled: Bool, listenerActive: Bool) {
         audioQueue.async { [weak self] in
             guard let self else { return }
@@ -83,278 +79,217 @@ final class AudioPlayer {
 
             if enabled && listenerActive {
                 self.activateSharedPlaybackSessionIfNeeded()
+                if let format = self.activeFormat {
+                    self.connectGraphIfNeededLocked(format: format)
+                }
             } else {
-                self.stopAndFlushLocked(clearFormat: false)
+                self.stopEngineAndPlayerLocked()
                 self.deactivateAudioSessionIfNeeded()
             }
         }
     }
 
-    /// Flushes queued samples so returning from background or stream reconnect starts with fresh <35 ms latency.
+    /// Flushes queued buffers on foreground return or reconnect so playback starts fresh with minimal latency.
     func flushAndResync() {
         audioQueue.async { [weak self] in
-            self?.stopAndFlushLocked(clearFormat: false)
+            guard let self else { return }
+            self.resetPendingCount()
+            if self.playerNode.isPlaying {
+                self.playerNode.stop()
+            }
         }
     }
 
-    /// Stops playback and clears format state when a stream ends.
+    /// Stops playback when a stream disconnects.
     func resetForStreamEnd(keepSessionIfEnabledAndListening: Bool) {
         audioQueue.async { [weak self] in
             guard let self else { return }
-            self.stopAndFlushLocked(clearFormat: true)
+            self.stopEngineAndPlayerLocked()
+            self.activeConfig = nil
+            self.activeFormat = nil
+            self.isGraphConnected = false
             if !keepSessionIfEnabledAndListening {
                 self.deactivateAudioSessionIfNeeded()
             }
         }
     }
 
-    /// Parses 40-byte `AudioStreamBasicDescription` from `audioConfig` (`type = 3`).
-    func handleAudioConfigPayload(_ payload: Data) {
-        let expectedSize = MemoryLayout<AudioStreamBasicDescription>.size
-        guard payload.count >= expectedSize else { return }
-        let asbdSlice = Data(payload.prefix(expectedSize))
+    /// Parses 12-byte big-endian `MirrorAudioConfig` from `audioConfig` (`type = 3`).
+    @discardableResult
+    func handleAudioConfigPayload(_ payload: Data) -> MirrorAudioConfig? {
+        guard let config = MirrorAudioConfig.parse(from: payload) else {
+            return nil
+        }
 
         audioQueue.async { [weak self] in
             guard let self else { return }
-            if self.rawIncomingASBDData == asbdSlice, self.audioFormatDescription != nil {
+            if self.activeConfig == config, self.activeFormat != nil {
                 return
             }
 
-            var incoming = AudioStreamBasicDescription()
-            _ = withUnsafeMutableBytes(of: &incoming) { dst in
-                asbdSlice.copyBytes(to: dst)
-            }
-
-            guard incoming.mFormatID == kAudioFormatLinearPCM,
-                  incoming.mSampleRate > 0,
-                  incoming.mChannelsPerFrame >= 1,
-                  incoming.mChannelsPerFrame <= 8,
-                  (incoming.mBitsPerChannel == 16 || incoming.mBitsPerChannel == 32) else {
+            guard let newFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: Double(config.sampleRate),
+                channels: AVAudioChannelCount(config.channels),
+                interleaved: false
+            ) else {
                 return
             }
 
-            let isBE16 = (incoming.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0 && incoming.mBitsPerChannel == 16
-            let isPlanar = (incoming.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 && incoming.mChannelsPerFrame > 1
+            self.stopEngineAndPlayerLocked()
+            self.activeConfig = config
+            self.activeFormat = newFormat
+            self.isGraphConnected = false
 
-            var normalized = incoming
-            if isBE16 {
-                normalized.mFormatFlags &= ~kAudioFormatFlagIsBigEndian
+            if self.isEnabled {
+                self.activateSharedPlaybackSessionIfNeeded()
+                self.connectGraphIfNeededLocked(format: newFormat)
             }
-            if isPlanar {
-                normalized.mFormatFlags &= ~kAudioFormatFlagIsNonInterleaved
-            }
-            normalized.mFormatFlags |= kAudioFormatFlagIsPacked
-
-            let bytesPerSample = normalized.mBitsPerChannel / 8
-            normalized.mFramesPerPacket = 1
-            normalized.mBytesPerFrame = bytesPerSample * normalized.mChannelsPerFrame
-            normalized.mBytesPerPacket = normalized.mBytesPerFrame
-
-            var newDesc: CMAudioFormatDescription?
-            let status = CMAudioFormatDescriptionCreate(
-                allocator: kCFAllocatorDefault,
-                asbd: &normalized,
-                layoutSize: 0,
-                layout: nil,
-                magicCookieSize: 0,
-                magicCookie: nil,
-                extensions: nil,
-                formatDescriptionOut: &newDesc
-            )
-
-            guard status == noErr, let validDesc = newDesc else {
-                return
-            }
-
-            self.stopAndFlushLocked(clearFormat: false)
-            self.rawIncomingASBDData = asbdSlice
-            self.playbackASBD = normalized
-            self.audioFormatDescription = validDesc
-            self.sourceIsBigEndian16 = isBE16
-            self.sourceIsNonInterleaved = isPlanar
-            self.sourceBitsPerChannel = incoming.mBitsPerChannel
-            self.sourceChannels = incoming.mChannelsPerFrame
         }
+
+        return config
     }
 
-    /// Converts and enqueues raw LPCM audio bytes from `audioPCM` (`type = 4`).
+    /// Converts canonical Interleaved Int16 Little-Endian `audioPCM` (`type = 4`) into a Float32 non-interleaved
+    /// `AVAudioPCMBuffer` and schedules it immediately on `AVAudioPlayerNode`.
     func handleAudioPCMPayload(_ payload: Data) {
         guard !payload.isEmpty else { return }
+
+        pendingLock.lock()
+        let currentPending = pendingBuffers
+        pendingLock.unlock()
+
+        // Drop incoming packet before allocation if >= 6 buffers are already queued (<80 ms latency cap).
+        guard currentPending < Self.maxPendingBuffers else {
+            return
+        }
 
         audioQueue.async { [weak self] in
             guard let self,
                   self.isEnabled,
-                  let formatDesc = self.audioFormatDescription else {
+                  let config = self.activeConfig,
+                  let format = self.activeFormat else {
                 return
             }
 
-            self.activateSharedPlaybackSessionIfNeeded()
-
-            let bytesPerFrame = Int(self.playbackASBD.mBytesPerFrame)
+            let channels = Int(config.channels)
+            let bytesPerFrame = channels * 2
             guard bytesPerFrame > 0 else { return }
 
             let frameCount = payload.count / bytesPerFrame
-            let usableByteCount = frameCount * bytesPerFrame
-            guard frameCount > 0, usableByteCount > 0 else { return }
+            guard frameCount > 0 else { return }
 
-            if self.audioRenderer.status == .failed {
-                self.stopAndFlushLocked(clearFormat: false)
+            self.pendingLock.lock()
+            if self.pendingBuffers >= Self.maxPendingBuffers {
+                self.pendingLock.unlock()
+                return
+            }
+            self.pendingLock.unlock()
+
+            self.activateSharedPlaybackSessionIfNeeded()
+            self.connectGraphIfNeededLocked(format: format)
+            guard self.ensureEngineAndPlayerRunningLocked() else {
+                return
             }
 
-            let sampleRate = self.playbackASBD.mSampleRate
-            let timescale = Int32(sampleRate.rounded())
-            guard timescale > 0 else { return }
+            guard let pcmBuffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(frameCount)
+            ),
+            let floatChannels = pcmBuffer.floatChannelData else {
+                return
+            }
 
-            // Check for latency drift (>150 ms) or post-silence gap underrun (< -20 ms).
-            if self.isClockRunning {
-                let currentSyncSeconds = CMTimeGetSeconds(self.synchronizer.currentTime())
-                let scheduledEndSeconds = Double(self.sampleCursor) / sampleRate
-                if currentSyncSeconds.isFinite {
-                    let bufferedSeconds = scheduledEndSeconds - currentSyncSeconds
-                    if bufferedSeconds > Self.maxBufferedLatencySeconds || bufferedSeconds < Self.underrunThresholdSeconds {
-                        self.audioRenderer.flush()
-                        self.isClockRunning = false
-                        self.sampleCursor = 0
+            pcmBuffer.frameLength = AVAudioFrameCount(frameCount)
+
+            let scale: Float = 1.0 / 32768.0
+            payload.withUnsafeBytes { rawBuf in
+                guard let src = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+
+                if channels == 2 {
+                    let leftDst = floatChannels[0]
+                    let rightDst = floatChannels[1]
+                    var offset = 0
+                    for f in 0..<frameCount {
+                        let lWord = UInt16(src[offset]) | (UInt16(src[offset + 1]) << 8)
+                        let rWord = UInt16(src[offset + 2]) | (UInt16(src[offset + 3]) << 8)
+                        leftDst[f] = Float(Int16(bitPattern: lWord)) * scale
+                        rightDst[f] = Float(Int16(bitPattern: rWord)) * scale
+                        offset += 4
+                    }
+                } else {
+                    let monoDst = floatChannels[0]
+                    var offset = 0
+                    for f in 0..<frameCount {
+                        let word = UInt16(src[offset]) | (UInt16(src[offset + 1]) << 8)
+                        monoDst[f] = Float(Int16(bitPattern: word)) * scale
+                        offset += 2
                     }
                 }
             }
 
-            guard let blockBuffer = self.makeNormalizedBlockBuffer(from: payload, usableByteCount: usableByteCount, frameCount: frameCount) else {
-                return
-            }
+            self.pendingLock.lock()
+            self.pendingBuffers += 1
+            let generation = self.scheduleGeneration
+            self.pendingLock.unlock()
 
-            let pts = CMTime(value: self.sampleCursor, timescale: timescale)
-            var timing = CMSampleTimingInfo(
-                duration: CMTime(value: 1, timescale: timescale),
-                presentationTimeStamp: pts,
-                decodeTimeStamp: .invalid
-            )
-            var sampleSize = bytesPerFrame
-            var sampleBuffer: CMSampleBuffer?
-
-            let sbStatus = CMSampleBufferCreateReady(
-                allocator: kCFAllocatorDefault,
-                dataBuffer: blockBuffer,
-                formatDescription: formatDesc,
-                sampleCount: frameCount,
-                sampleTimingEntryCount: 1,
-                sampleTimingArray: &timing,
-                sampleSizeEntryCount: 1,
-                sampleSizeArray: &sampleSize,
-                sampleBufferOut: &sampleBuffer
-            )
-
-            guard sbStatus == noErr, let sampleBuffer else {
-                return
-            }
-
-            self.audioRenderer.enqueue(sampleBuffer)
-            self.sampleCursor += Int64(frameCount)
-
-            if !self.isClockRunning {
-                self.isClockRunning = true
-                let startTime = CMTime(seconds: -Self.initialJitterBufferSeconds, preferredTimescale: timescale)
-                self.synchronizer.setRate(1.0, time: startTime)
+            self.playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataConsumed) { [weak self] _ in
+                self?.decrementPending(forGeneration: generation)
             }
         }
     }
 
-    // MARK: - Private Helpers (exclusively on audioQueue)
+    // MARK: - Private Engine & Session Management (exclusively on audioQueue)
 
-    private func makeNormalizedBlockBuffer(from payload: Data, usableByteCount: Int, frameCount: Int) -> CMBlockBuffer? {
-        var blockBuffer: CMBlockBuffer?
-        let createStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: usableByteCount,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: usableByteCount,
-            flags: kCMBlockBufferAssureMemoryNowFlag,
-            blockBufferOut: &blockBuffer
-        )
-        guard createStatus == kCMBlockBufferNoErr, let blockBuffer else {
-            return nil
+    private func connectGraphIfNeededLocked(format: AVAudioFormat) {
+        guard !isGraphConnected else { return }
+
+        if engine.isRunning {
+            playerNode.stop()
+            engine.stop()
+        }
+        resetPendingCount()
+
+        if playerNode.engine == nil {
+            engine.attach(playerNode)
         }
 
-        if !sourceIsBigEndian16 && !sourceIsNonInterleaved {
-            let copyStatus: OSStatus = payload.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return -1 }
-                return CMBlockBufferReplaceDataBytes(
-                    with: base,
-                    blockBuffer: blockBuffer,
-                    offsetIntoDestination: 0,
-                    dataLength: usableByteCount
-                )
-            }
-            return copyStatus == kCMBlockBufferNoErr ? blockBuffer : nil
-        }
+        engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 1.0
+        playerNode.volume = 1.0
+        engine.prepare()
+        isGraphConnected = true
+    }
 
-        if scratchPCM.count < usableByteCount {
-            scratchPCM = [UInt8](repeating: 0, count: usableByteCount)
-        }
-
-        let channels = Int(sourceChannels)
-
-        payload.withUnsafeBytes { srcRaw in
-            guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-
-            scratchPCM.withUnsafeMutableBufferPointer { dstBuf in
-                guard let dst = dstBuf.baseAddress else { return }
-
-                if !sourceIsNonInterleaved && sourceIsBigEndian16 {
-                    // Fast interleaved 16-bit Big-Endian -> Little-Endian swap
-                    var i = 0
-                    while i + 1 < usableByteCount {
-                        dst[i] = src[i + 1]
-                        dst[i + 1] = src[i]
-                        i += 2
-                    }
-                } else if sourceIsNonInterleaved && sourceBitsPerChannel == 16 {
-                    // Planar 16-bit (optional Big-Endian) -> Interleaved Little-Endian
-                    let channelStride = frameCount * 2
-                    for f in 0..<frameCount {
-                        for ch in 0..<channels {
-                            let srcOffset = ch * channelStride + f * 2
-                            let dstOffset = (f * channels + ch) * 2
-                            if sourceIsBigEndian16 {
-                                dst[dstOffset] = src[srcOffset + 1]
-                                dst[dstOffset + 1] = src[srcOffset]
-                            } else {
-                                dst[dstOffset] = src[srcOffset]
-                                dst[dstOffset + 1] = src[srcOffset + 1]
-                            }
-                        }
-                    }
-                } else if sourceIsNonInterleaved && sourceBitsPerChannel == 32 {
-                    // Planar 32-bit -> Interleaved 32-bit
-                    let channelStride = frameCount * 4
-                    for f in 0..<frameCount {
-                        for ch in 0..<channels {
-                            let srcOffset = ch * channelStride + f * 4
-                            let dstOffset = (f * channels + ch) * 4
-                            dst[dstOffset] = src[srcOffset]
-                            dst[dstOffset + 1] = src[srcOffset + 1]
-                            dst[dstOffset + 2] = src[srcOffset + 2]
-                            dst[dstOffset + 3] = src[srcOffset + 3]
-                        }
-                    }
+    private func ensureEngineAndPlayerRunningLocked() -> Bool {
+        if !engine.isRunning {
+            do {
+                try engine.start()
+            } catch {
+                hasActivatedAudioSession = false
+                activateSharedPlaybackSessionIfNeeded()
+                do {
+                    try engine.start()
+                } catch {
+                    return false
                 }
             }
         }
 
-        let replaceStatus: OSStatus = scratchPCM.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return -1 }
-            return CMBlockBufferReplaceDataBytes(
-                with: base,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: usableByteCount
-            )
+        if !playerNode.isPlaying {
+            playerNode.play()
         }
+        return true
+    }
 
-        return replaceStatus == kCMBlockBufferNoErr ? blockBuffer : nil
+    private func stopEngineAndPlayerLocked() {
+        resetPendingCount()
+        if playerNode.engine != nil, engine.isRunning || playerNode.isPlaying {
+            playerNode.stop()
+        }
+        if engine.isRunning {
+            engine.stop()
+        }
     }
 
     private func activateSharedPlaybackSessionIfNeeded() {
@@ -365,7 +300,7 @@ final class AudioPlayer {
             try session.setActive(true)
             hasActivatedAudioSession = true
         } catch {
-            // Keep trying cleanly on next audio state update if temporarily busy.
+            // Retry cleanly on next audio packet if iOS audio system is momentarily transitioning.
         }
     }
 
@@ -375,37 +310,78 @@ final class AudioPlayer {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func stopAndFlushLocked(clearFormat: Bool) {
-        if isClockRunning || synchronizer.rate != 0 {
-            synchronizer.setRate(0.0, time: .zero)
-        }
-        audioRenderer.flush()
-        isClockRunning = false
-        sampleCursor = 0
+    private func resetPendingCount() {
+        pendingLock.lock()
+        scheduleGeneration &+= 1
+        pendingBuffers = 0
+        pendingLock.unlock()
+    }
 
-        if clearFormat {
-            rawIncomingASBDData = nil
-            audioFormatDescription = nil
+    private func decrementPending(forGeneration generation: UInt64) {
+        pendingLock.lock()
+        if scheduleGeneration == generation {
+            pendingBuffers = max(0, pendingBuffers - 1)
+        }
+        pendingLock.unlock()
+    }
+
+    private func handleEngineConfigurationChange() {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.resetPendingCount()
+            self.isGraphConnected = false
+            if self.isEnabled, let format = self.activeFormat {
+                self.activateSharedPlaybackSessionIfNeeded()
+                self.connectGraphIfNeededLocked(format: format)
+            }
         }
     }
 
-    private func rebuildRendererAfterMediaReset() {
+    private func handleAudioSessionInterruption(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let rawType = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+            return
+        }
+
         audioQueue.async { [weak self] in
             guard let self else { return }
-            self.stopAndFlushLocked(clearFormat: false)
+            switch type {
+            case .began:
+                self.stopEngineAndPlayerLocked()
+                self.hasActivatedAudioSession = false
+            case .ended:
+                if self.isEnabled {
+                    self.activateSharedPlaybackSessionIfNeeded()
+                    self.isGraphConnected = false
+                    if let format = self.activeFormat {
+                        self.connectGraphIfNeededLocked(format: format)
+                    }
+                }
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func handleMediaServicesReset() {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.resetPendingCount()
             self.hasActivatedAudioSession = false
+            self.isGraphConnected = false
 
-            let newSync = AVSampleBufferRenderSynchronizer()
-            let newRenderer = AVSampleBufferAudioRenderer()
-            newRenderer.volume = 1.0
-            newRenderer.isMuted = false
-            newSync.addRenderer(newRenderer)
-
-            self.synchronizer = newSync
-            self.audioRenderer = newRenderer
+            let freshEngine = AVAudioEngine()
+            let freshPlayer = AVAudioPlayerNode()
+            freshEngine.attach(freshPlayer)
+            self.engine = freshEngine
+            self.playerNode = freshPlayer
 
             if self.isEnabled {
                 self.activateSharedPlaybackSessionIfNeeded()
+                if let format = self.activeFormat {
+                    self.connectGraphIfNeededLocked(format: format)
+                }
             }
         }
     }
