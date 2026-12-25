@@ -29,9 +29,9 @@ struct SenderView: View {
                 .background(Color.accentColor.opacity(0.15), in: Circle())
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Start Screen Mirroring (H.264)")
+                Text("Start Screen Mirroring (H.264 + Stereo Audio)")
                     .font(.subheadline.bold())
-                Text("Tap the record icon to launch BroadcastExtension. It auto-discovers the iPad and streams 60fps hardware H.264 video.")
+                Text("Tap the record icon to launch BroadcastExtension. Auto-reconnects to iPad and streams 60fps H.264 video with optional lossless audio.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

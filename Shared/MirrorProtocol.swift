@@ -54,6 +54,8 @@ public enum MirrorPacketType: UInt8, CustomStringConvertible {
     case videoFrame = 2
     case audioConfig = 3
     case audioPCM = 4
+    case requestKeyframe = 5
+    case audioControl = 6
     case pong = 99
 
     public var description: String {
@@ -63,6 +65,8 @@ public enum MirrorPacketType: UInt8, CustomStringConvertible {
         case .videoFrame: return "videoFrame(2)"
         case .audioConfig: return "audioConfig(3)"
         case .audioPCM: return "audioPCM(4)"
+        case .requestKeyframe: return "requestKeyframe(5)"
+        case .audioControl: return "audioControl(6)"
         case .pong: return "pong(99)"
         }
     }

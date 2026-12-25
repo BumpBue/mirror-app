@@ -12,12 +12,11 @@ final class VideoStreamDecoder {
         let visualHeight: Int32
     }
 
-    let displayLayer: AVSampleBufferDisplayLayer
-
     private let decoderLock = NSLock()
+    private(set) var displayLayer: AVSampleBufferDisplayLayer
     private var formatDescription: CMVideoFormatDescription?
     private var lastConfig: MirrorVideoConfig?
-    private var needsKeyframe = true
+    private var waitingForKeyframe = true
 
     init() {
         let layer = AVSampleBufferDisplayLayer()
@@ -81,7 +80,7 @@ final class VideoStreamDecoder {
         formatDescription = validDesc
         lastConfig = config
         if spsOrPpsChanged {
-            needsKeyframe = true
+            waitingForKeyframe = true
         }
 
         let dims = CMVideoFormatDescriptionGetDimensions(validDesc)
@@ -108,17 +107,19 @@ final class VideoStreamDecoder {
             return false
         }
 
-        if isRendererFailed() {
-            flushRendererKeepImage()
-            needsKeyframe = true
+        let targetLayer = displayLayer
+
+        if Self.isRendererFailed(on: targetLayer) {
+            Self.flushRendererKeepImage(on: targetLayer)
+            waitingForKeyframe = true
         }
 
-        if needsKeyframe {
+        if waitingForKeyframe {
             guard isIDR else {
                 decoderLock.unlock()
                 return false
             }
-            needsKeyframe = false
+            waitingForKeyframe = false
         }
         decoderLock.unlock()
 
@@ -185,50 +186,84 @@ final class VideoStreamDecoder {
             )
         }
 
-        enqueueOnRenderer(sampleBuffer)
+        Self.enqueue(sampleBuffer, on: targetLayer)
         return true
+    }
+
+    func markWaitingForKeyframe() {
+        decoderLock.lock()
+        waitingForKeyframe = true
+        decoderLock.unlock()
     }
 
     func resetParserState() {
         decoderLock.lock()
         formatDescription = nil
         lastConfig = nil
-        needsKeyframe = true
+        waitingForKeyframe = true
         decoderLock.unlock()
     }
 
     func flushAndReset() {
-        resetParserState()
-        if #available(iOS 17.0, *) {
-            displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-        } else {
-            displayLayer.flushAndRemoveImage()
-        }
+        decoderLock.lock()
+        formatDescription = nil
+        lastConfig = nil
+        waitingForKeyframe = true
+        let layer = displayLayer
+        decoderLock.unlock()
+
+        Self.flushAndRemoveImage(on: layer)
+    }
+
+    /// Cleanly flushes and recreates `AVSampleBufferDisplayLayer` upon returning from iPad backgrounding,
+    /// preserving the last known SPS/PPS while setting `waitingForKeyframe = true` so the next IDR frame renders immediately.
+    @MainActor
+    func prepareForForegroundResume(isAspectFill: Bool) {
+        let freshLayer = AVSampleBufferDisplayLayer()
+        freshLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        freshLayer.backgroundColor = UIColor.black.cgColor
+
+        decoderLock.lock()
+        let oldLayer = displayLayer
+        displayLayer = freshLayer
+        waitingForKeyframe = true
+        decoderLock.unlock()
+
+        Self.flushAndRemoveImage(on: oldLayer)
+        oldLayer.removeFromSuperlayer()
     }
 
     // MARK: - Private Renderer Helpers (iOS 16.0+ compatible)
 
-    private func isRendererFailed() -> Bool {
+    private static func isRendererFailed(on layer: AVSampleBufferDisplayLayer) -> Bool {
         if #available(iOS 17.0, *) {
-            return displayLayer.sampleBufferRenderer.status == .failed
+            return layer.sampleBufferRenderer.status == .failed
         } else {
-            return displayLayer.status == .failed
+            return layer.status == .failed
         }
     }
 
-    private func flushRendererKeepImage() {
+    private static func flushRendererKeepImage(on layer: AVSampleBufferDisplayLayer) {
         if #available(iOS 17.0, *) {
-            displayLayer.sampleBufferRenderer.flush()
+            layer.sampleBufferRenderer.flush()
         } else {
-            displayLayer.flush()
+            layer.flush()
         }
     }
 
-    private func enqueueOnRenderer(_ sampleBuffer: CMSampleBuffer) {
+    private static func flushAndRemoveImage(on layer: AVSampleBufferDisplayLayer) {
         if #available(iOS 17.0, *) {
-            displayLayer.sampleBufferRenderer.enqueue(sampleBuffer)
+            layer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         } else {
-            displayLayer.enqueue(sampleBuffer)
+            layer.flushAndRemoveImage()
+        }
+    }
+
+    private static func enqueue(_ sampleBuffer: CMSampleBuffer, on layer: AVSampleBufferDisplayLayer) {
+        if #available(iOS 17.0, *) {
+            layer.sampleBufferRenderer.enqueue(sampleBuffer)
+        } else {
+            layer.enqueue(sampleBuffer)
         }
     }
 
@@ -256,10 +291,12 @@ final class VideoStreamDecoder {
     }
 }
 
-/// UIKit container hosting `AVSampleBufferDisplayLayer` with orientation-aware bounds and rotation transform.
+/// UIKit container hosting `AVSampleBufferDisplayLayer` with orientation-aware bounds, 180° flip override, and Fill/Fit gravity.
 final class VideoDisplayContainerView: UIView {
     private weak var attachedDisplayLayer: AVSampleBufferDisplayLayer?
     private var orientationRaw: UInt8 = 1
+    private var flip180 = false
+    private var isAspectFill = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -272,22 +309,38 @@ final class VideoDisplayContainerView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func attach(displayLayer: AVSampleBufferDisplayLayer, orientation: UInt8) {
+    func syncConfiguration(
+        displayLayer: AVSampleBufferDisplayLayer,
+        orientation: UInt8,
+        flip180: Bool,
+        isAspectFill: Bool
+    ) {
+        var needsLayout = false
+
         if attachedDisplayLayer !== displayLayer {
             attachedDisplayLayer?.removeFromSuperlayer()
-            displayLayer.videoGravity = .resizeAspect
             displayLayer.backgroundColor = UIColor.black.cgColor
             layer.addSublayer(displayLayer)
             attachedDisplayLayer = displayLayer
+            needsLayout = true
         }
-        orientationRaw = orientation
-        updateLayerLayout()
-    }
 
-    func updateOrientation(_ newOrientation: UInt8) {
-        guard orientationRaw != newOrientation else { return }
-        orientationRaw = newOrientation
-        updateLayerLayout()
+        let targetGravity: AVLayerVideoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        if displayLayer.videoGravity != targetGravity {
+            displayLayer.videoGravity = targetGravity
+            self.isAspectFill = isAspectFill
+            needsLayout = true
+        }
+
+        if orientationRaw != orientation || self.flip180 != flip180 {
+            orientationRaw = orientation
+            self.flip180 = flip180
+            needsLayout = true
+        }
+
+        if needsLayout {
+            updateLayerLayout()
+        }
     }
 
     func detachDisplayLayer() {
@@ -304,7 +357,8 @@ final class VideoDisplayContainerView: UIView {
 
     private func updateLayerLayout() {
         guard let displayLayer = attachedDisplayLayer else { return }
-        let (transform, swapsAxes) = Self.transform(for: orientationRaw)
+        let (baseTransform, swapsAxes) = Self.transform(for: orientationRaw)
+        let finalTransform = flip180 ? baseTransform.rotated(by: .pi) : baseTransform
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -315,7 +369,7 @@ final class VideoDisplayContainerView: UIView {
             displayLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
         }
         displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
-        displayLayer.setAffineTransform(transform)
+        displayLayer.setAffineTransform(finalTransform)
         CATransaction.commit()
     }
 
@@ -323,6 +377,8 @@ final class VideoDisplayContainerView: UIView {
         transform(for: rawOrientation).swapsAxes
     }
 
+    /// ReplayKit `RPVideoSampleOrientationKey` rotation mapping:
+    /// `.right` (6) rotates -pi/2 and `.left` (8) rotates +pi/2 so both Landscape Left and Landscape Right render upright.
     static func transform(for rawOrientation: UInt8) -> (transform: CGAffineTransform, swapsAxes: Bool) {
         let orientation = CGImagePropertyOrientation(rawValue: UInt32(rawOrientation)) ?? .up
         switch orientation {
@@ -335,13 +391,13 @@ final class VideoDisplayContainerView: UIView {
         case .downMirrored:
             return (CGAffineTransform(rotationAngle: .pi).scaledBy(x: -1, y: 1), false)
         case .leftMirrored:
-            return (CGAffineTransform(rotationAngle: -.pi / 2).scaledBy(x: -1, y: 1), true)
-        case .right:
-            return (CGAffineTransform(rotationAngle: .pi / 2), true)
-        case .rightMirrored:
             return (CGAffineTransform(rotationAngle: .pi / 2).scaledBy(x: -1, y: 1), true)
-        case .left:
+        case .right:
             return (CGAffineTransform(rotationAngle: -.pi / 2), true)
+        case .rightMirrored:
+            return (CGAffineTransform(rotationAngle: -.pi / 2).scaledBy(x: -1, y: 1), true)
+        case .left:
+            return (CGAffineTransform(rotationAngle: .pi / 2), true)
         @unknown default:
             return (.identity, false)
         }
@@ -350,17 +406,30 @@ final class VideoDisplayContainerView: UIView {
 
 struct VideoDecoderView: UIViewRepresentable {
     let decoder: VideoStreamDecoder
+    let layerRevision: UUID
     let orientation: UInt8
+    let flip180: Bool
+    let isAspectFill: Bool
 
     func makeUIView(context: Context) -> VideoDisplayContainerView {
         let view = VideoDisplayContainerView()
-        view.attach(displayLayer: decoder.displayLayer, orientation: orientation)
+        view.syncConfiguration(
+            displayLayer: decoder.displayLayer,
+            orientation: orientation,
+            flip180: flip180,
+            isAspectFill: isAspectFill
+        )
         return view
     }
 
     func updateUIView(_ uiView: VideoDisplayContainerView, context: Context) {
-        uiView.attach(displayLayer: decoder.displayLayer, orientation: orientation)
-        uiView.updateOrientation(orientation)
+        _ = layerRevision
+        uiView.syncConfiguration(
+            displayLayer: decoder.displayLayer,
+            orientation: orientation,
+            flip180: flip180,
+            isAspectFill: isAspectFill
+        )
     }
 
     static func dismantleUIView(_ uiView: VideoDisplayContainerView, coordinator: ()) {

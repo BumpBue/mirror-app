@@ -18,6 +18,7 @@ private final class ReceiverSessionStore {
     var sessions: [UUID: ReceiverClientSession] = [:]
     var activeVideoSessionID: UUID?
     var hasEnteredVideoMode = false
+    var isAudioEnabled = false
 
     // Rolling throughput & frame counters (exclusively mutated on networkQueue)
     var framesInWindow = 0
@@ -34,8 +35,21 @@ private final class ReceiverSessionStore {
     }
 }
 
+private final class NotificationObserverBag {
+    var tokens: [NSObjectProtocol] = []
+
+    deinit {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 @MainActor
 final class ReceiverManager: ObservableObject {
+    private static let audioEnabledDefaultsKey = "com.localmirror.receiver.iphoneAudioEnabled"
+    private static let aspectFillDefaultsKey = "com.localmirror.receiver.aspectFill"
+
     @Published private(set) var isListening = false
     @Published private(set) var statusText = "Stopped"
     @Published private(set) var listeningPort: UInt16?
@@ -44,22 +58,56 @@ final class ReceiverManager: ObservableObject {
     @Published private(set) var receivedPacketCount = 0
     @Published private(set) var logs: [LogEntry] = []
 
-    // Phase 3 Video Streaming State
+    // Video & HUD State
     @Published private(set) var isReceivingVideo = false
     @Published var isHUDVisible = false
+    @Published private(set) var displayLayerRevision = UUID()
     @Published private(set) var videoOrientation: UInt8 = 1
     @Published private(set) var videoResolutionText = "--"
     @Published private(set) var videoFPS: Double = 0
     @Published private(set) var videoBitrateMbps: Double = 0
+    @Published var isFlipped180 = false
+
+    @Published var isAspectFill: Bool {
+        didSet {
+            UserDefaults.standard.set(isAspectFill, forKey: Self.aspectFillDefaultsKey)
+        }
+    }
+
+    // Persistent Car-Friendly iPhone Audio Toggle
+    @Published var isAudioEnabled: Bool {
+        didSet {
+            guard isAudioEnabled != oldValue else { return }
+            UserDefaults.standard.set(isAudioEnabled, forKey: Self.audioEnabledDefaultsKey)
+            applyAudioToggleChange(isAudioEnabled)
+        }
+    }
 
     let videoDecoder = VideoStreamDecoder()
+    private let audioPlayer = AudioPlayer()
 
     private let networkQueue = DispatchQueue(label: "com.localmirror.receiver.network", qos: .userInteractive)
     private let sessionStore = ReceiverSessionStore()
     private var listener: NWListener?
+    private var shouldBeListening = false
+    private var isListenerHealthy = false
+    private var didEnterBackground = false
+    private let observerBag = NotificationObserverBag()
 
     init() {
+        let savedAudio = UserDefaults.standard.bool(forKey: Self.audioEnabledDefaultsKey)
+        let savedFill = UserDefaults.standard.bool(forKey: Self.aspectFillDefaultsKey)
+        self.isAudioEnabled = savedAudio
+        self.isAspectFill = savedFill
+        self.sessionStore.isAudioEnabled = savedAudio
+
+        // Do NOT activate AVAudioSession on launch; only sync disabled state cleanly.
+        if !savedAudio {
+            audioPlayer.setEnabled(false, listenerActive: false)
+        }
+
         refreshLocalAddresses()
+        setupLifecycleObservers()
     }
 
     func refreshLocalAddresses() {
@@ -67,7 +115,7 @@ final class ReceiverManager: ObservableObject {
     }
 
     func toggleListening() {
-        if isListening {
+        if shouldBeListening {
             stopListening()
         } else {
             startListening()
@@ -75,47 +123,29 @@ final class ReceiverManager: ObservableObject {
     }
 
     func startListening() {
-        guard !isListening else { return }
-        refreshLocalAddresses()
-
-        let deviceName = UIDevice.current.name
-        do {
-            let newListener = try NWListener(using: MirrorProtocol.makeTCPParameters())
-            newListener.service = NWListener.Service(name: deviceName, type: MirrorProtocol.bonjourServiceType)
-
-            newListener.stateUpdateHandler = { [weak self] state in
-                Task { @MainActor [weak self] in
-                    self?.handleListenerState(state)
-                }
-            }
-
-            newListener.newConnectionHandler = { [weak self] connection in
-                self?.acceptConnection(connection)
-            }
-
-            listener = newListener
-            isListening = true
-            statusText = "Starting..."
-            UIApplication.shared.isIdleTimerDisabled = true
-            appendLog("Starting Bonjour listener '\(deviceName)' (\(MirrorProtocol.bonjourServiceType))...")
-            newListener.start(queue: networkQueue)
-        } catch {
-            statusText = "Failed: \(error.localizedDescription)"
-            appendLog("Listener init error: \(error.localizedDescription)")
-            UIApplication.shared.isIdleTimerDisabled = false
-        }
+        guard !shouldBeListening else { return }
+        shouldBeListening = true
+        isListening = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        audioPlayer.setEnabled(isAudioEnabled, listenerActive: true)
+        startListenerInstance()
     }
 
     func stopListening() {
-        guard isListening || listener != nil else { return }
+        guard shouldBeListening || isListening || listener != nil else { return }
 
-        let activeListener = listener
-        listener = nil
+        shouldBeListening = false
         isListening = false
+        isListenerHealthy = false
         listeningPort = nil
         statusText = "Stopped"
         connectedClients = []
-        endFullScreenVideoUI(logMessage: nil)
+
+        let activeListener = listener
+        listener = nil
+
+        endFullScreenVideoUI(logMessage: nil, keepAudioSession: false)
+        audioPlayer.setEnabled(false, listenerActive: false)
         UIApplication.shared.isIdleTimerDisabled = false
 
         let store = sessionStore
@@ -135,21 +165,10 @@ final class ReceiverManager: ObservableObject {
         appendLog("Listener stopped.")
     }
 
-    /// Disconnects the currently streaming video client and returns to the Receiver waiting screen.
+    /// Disconnects from the HUD and returns cleanly to the Receiver screen without triggering an unwanted auto-pop-back.
     func disconnectActiveVideoStream() {
-        endFullScreenVideoUI(logMessage: "Disconnected active video stream.")
-
-        let store = sessionStore
-        let decoder = videoDecoder
-        networkQueue.async { [weak self] in
-            decoder.resetParserState()
-            store.resetVideoMetrics()
-            guard let videoID = store.activeVideoSessionID else { return }
-            store.activeVideoSessionID = nil
-            if let session = store.sessions[videoID] {
-                self?.closeSession(session)
-            }
-        }
+        appendLog("Disconnected from HUD.")
+        stopListening()
     }
 
     func clearLogs() {
@@ -157,15 +176,164 @@ final class ReceiverManager: ObservableObject {
         receivedPacketCount = 0
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    // MARK: - App Lifecycle & Seamless Foreground Recovery
+
+    private func setupLifecycleObservers() {
+        let bgToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.didEnterBackground = true
+                self.videoDecoder.markWaitingForKeyframe()
+                self.audioPlayer.flushAndResync()
+            }
+        }
+
+        let fgToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleForegroundReturn(recreateDisplayLayer: true)
+            }
+        }
+
+        let activeToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let needsRecreate = self.didEnterBackground
+                self.handleForegroundReturn(recreateDisplayLayer: needsRecreate)
+            }
+        }
+
+        observerBag.tokens = [bgToken, fgToken, activeToken]
+    }
+
+    private func handleForegroundReturn(recreateDisplayLayer: Bool) {
+        didEnterBackground = false
+        refreshLocalAddresses()
+
+        guard shouldBeListening else { return }
+        UIApplication.shared.isIdleTimerDisabled = true
+        audioPlayer.setEnabled(isAudioEnabled, listenerActive: true)
+
+        if recreateDisplayLayer {
+            videoDecoder.prepareForForegroundResume(isAspectFill: isAspectFill)
+            displayLayerRevision = UUID()
+            audioPlayer.flushAndResync()
+            appendLog("Foreground resume: refreshed display layer & requested IDR keyframe.")
+        } else {
+            videoDecoder.markWaitingForKeyframe()
+        }
+
+        if listener == nil || !isListenerHealthy {
+            startListenerInstance()
+        }
+
+        let audioByte: UInt8 = isAudioEnabled ? 1 : 0
+        let store = sessionStore
+        networkQueue.async {
+            let now = MirrorProtocol.currentTimestampMicroseconds()
+            let keyframeReq = MirrorPacket(type: .requestKeyframe, pts: now, payload: Data()).serialize()
+            let audioCtrl = MirrorPacket(type: .audioControl, pts: now, payload: Data([audioByte])).serialize()
+            var combined = Data(capacity: keyframeReq.count + audioCtrl.count)
+            combined.append(keyframeReq)
+            combined.append(audioCtrl)
+
+            for session in store.sessions.values {
+                session.connection.send(content: combined, completion: .contentProcessed { _ in })
+            }
+        }
+    }
+
+    private func applyAudioToggleChange(_ enabled: Bool) {
+        audioPlayer.setEnabled(enabled, listenerActive: shouldBeListening)
+
+        let store = sessionStore
+        let audioByte: UInt8 = enabled ? 1 : 0
+        networkQueue.async {
+            store.isAudioEnabled = enabled
+            let packet = MirrorPacket(
+                type: .audioControl,
+                pts: MirrorProtocol.currentTimestampMicroseconds(),
+                payload: Data([audioByte])
+            ).serialize()
+
+            for session in store.sessions.values {
+                session.connection.send(content: packet, completion: .contentProcessed { _ in })
+            }
+        }
+
+        if enabled {
+            appendLog("iPhone Audio ON (Lossless stereo • mixWithOthers).")
+        } else {
+            appendLog("iPhone Audio OFF (Silent map mode • iPad music undisturbed).")
+        }
+    }
+
+    // MARK: - NWListener Management
+
+    private func startListenerInstance() {
+        guard shouldBeListening else { return }
+
+        if let oldListener = listener {
+            listener = nil
+            isListenerHealthy = false
+            networkQueue.async {
+                oldListener.cancel()
+            }
+        }
+
+        refreshLocalAddresses()
+        let deviceName = UIDevice.current.name
+
+        do {
+            let newListener = try NWListener(using: MirrorProtocol.makeTCPParameters())
+            newListener.service = NWListener.Service(name: deviceName, type: MirrorProtocol.bonjourServiceType)
+
+            newListener.stateUpdateHandler = { [weak self] state in
+                Task { @MainActor [weak self] in
+                    self?.handleListenerState(state, for: newListener)
+                }
+            }
+
+            newListener.newConnectionHandler = { [weak self] connection in
+                self?.acceptConnection(connection)
+            }
+
+            listener = newListener
+            isListening = true
+            statusText = "Starting..."
+            appendLog("Advertising Bonjour '\(deviceName)' (\(MirrorProtocol.bonjourServiceType))...")
+            newListener.start(queue: networkQueue)
+        } catch {
+            isListenerHealthy = false
+            statusText = "Listener error: \(error.localizedDescription)"
+            appendLog("Listener init error: \(error.localizedDescription)")
+        }
+    }
+
+    private func handleListenerState(_ state: NWListener.State, for targetListener: NWListener) {
+        guard listener === targetListener else { return }
+
         switch state {
         case .setup:
             statusText = "Setting up..."
         case .waiting(let error):
+            isListenerHealthy = false
             statusText = "Waiting: \(error.localizedDescription)"
             appendLog("Listener waiting: \(error.localizedDescription)")
         case .ready:
-            let port = listener?.port?.rawValue
+            isListenerHealthy = true
+            let port = targetListener.port?.rawValue
             listeningPort = port
             refreshLocalAddresses()
             if let port {
@@ -176,15 +344,37 @@ final class ReceiverManager: ObservableObject {
                 appendLog("Ready & advertising Bonjour")
             }
         case .failed(let error):
-            statusText = "Failed: \(error.localizedDescription)"
-            appendLog("Listener failed: \(error.localizedDescription)")
-            stopListening()
+            isListenerHealthy = false
+            listeningPort = nil
+            listener = nil
+            networkQueue.async {
+                targetListener.cancel()
+            }
+
+            if shouldBeListening {
+                statusText = "Recovering listener..."
+                appendLog("Listener interrupted (\(error.localizedDescription)); auto-recovering.")
+                if UIApplication.shared.applicationState == .active {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        guard let self, self.shouldBeListening, self.listener == nil else { return }
+                        self.startListenerInstance()
+                    }
+                }
+            } else {
+                statusText = "Stopped"
+            }
         case .cancelled:
-            statusText = "Stopped"
+            isListenerHealthy = false
+            if !shouldBeListening {
+                statusText = "Stopped"
+            }
         @unknown default:
             break
         }
     }
+
+    // MARK: - Client Connection & Packet Handling (exclusively on networkQueue)
 
     nonisolated private func acceptConnection(_ connection: NWConnection) {
         let session = ReceiverClientSession(connection: connection)
@@ -194,6 +384,12 @@ final class ReceiverManager: ObservableObject {
             guard let self else { return }
             switch state {
             case .ready:
+                // Immediately inform client of current iPhone Audio preference & request fresh IDR keyframe.
+                let audioByte: UInt8 = self.sessionStore.isAudioEnabled ? 1 : 0
+                let now = MirrorProtocol.currentTimestampMicroseconds()
+                let audioCtrl = MirrorPacket(type: .audioControl, pts: now, payload: Data([audioByte])).serialize()
+                connection.send(content: audioCtrl, completion: .contentProcessed { _ in })
+
                 Task { @MainActor in
                     self.updateConnectedClients(adding: session.endpointDescription)
                     self.appendLog("Client connected: \(session.endpointDescription)")
@@ -312,7 +508,20 @@ final class ReceiverManager: ObservableObject {
                 }
             }
 
-            reportVideoMetricsIfNeeded()
+            reportStreamMetricsIfNeeded()
+
+        case .audioConfig:
+            sessionStore.bytesInWindow += MirrorProtocol.headerSize + packet.payload.count
+            sessionStore.packetsInWindow += 1
+            audioPlayer.handleAudioConfigPayload(packet.payload)
+
+        case .audioPCM:
+            sessionStore.bytesInWindow += MirrorProtocol.headerSize + packet.payload.count
+            sessionStore.packetsInWindow += 1
+            if sessionStore.isAudioEnabled {
+                audioPlayer.handleAudioPCMPayload(packet.payload)
+            }
+            reportStreamMetricsIfNeeded()
 
         default:
             Task { @MainActor in
@@ -327,12 +536,13 @@ final class ReceiverManager: ObservableObject {
             if sessionStore.activeVideoSessionID != nil {
                 videoDecoder.resetParserState()
                 sessionStore.resetVideoMetrics()
+                audioPlayer.flushAndResync()
             }
             sessionStore.activeVideoSessionID = session.id
         }
     }
 
-    nonisolated private func reportVideoMetricsIfNeeded() {
+    nonisolated private func reportStreamMetricsIfNeeded() {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let elapsedNs = nowNs &- sessionStore.windowStartUptimeNs
         guard elapsedNs >= 500_000_000 else { return } // 2 Hz HUD refresh
@@ -371,7 +581,11 @@ final class ReceiverManager: ObservableObject {
                     self.updateConnectedClients(removing: session.endpointDescription)
                 }
                 if wasActiveVideo {
-                    self.endFullScreenVideoUI(logMessage: "Broadcast ended (\(session.endpointDescription)).")
+                    let keepAudioReady = self.shouldBeListening && self.isAudioEnabled
+                    self.endFullScreenVideoUI(
+                        logMessage: "Stream disconnected (\(session.endpointDescription)). Waiting for reconnect...",
+                        keepAudioSession: keepAudioReady
+                    )
                 }
             }
         }
@@ -379,14 +593,15 @@ final class ReceiverManager: ObservableObject {
 
     private func enterFullScreenVideoUI() {
         UIApplication.shared.isIdleTimerDisabled = true
+        audioPlayer.setEnabled(isAudioEnabled, listenerActive: true)
         if !isReceivingVideo {
             isHUDVisible = false
             isReceivingVideo = true
-            appendLog("Receiving H.264 stream — entered full-screen view.")
+            appendLog("Receiving stream — entered full-screen view.")
         }
     }
 
-    private func endFullScreenVideoUI(logMessage: String?) {
+    private func endFullScreenVideoUI(logMessage: String?, keepAudioSession: Bool) {
         let wasReceiving = isReceivingVideo
         isReceivingVideo = false
         isHUDVisible = false
@@ -395,7 +610,8 @@ final class ReceiverManager: ObservableObject {
         videoResolutionText = "--"
         videoOrientation = 1
         videoDecoder.flushAndReset()
-        UIApplication.shared.isIdleTimerDisabled = isListening
+        audioPlayer.resetForStreamEnd(keepSessionIfEnabledAndListening: keepAudioSession)
+        UIApplication.shared.isIdleTimerDisabled = shouldBeListening
 
         if wasReceiving, let logMessage {
             appendLog(logMessage)

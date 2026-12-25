@@ -7,6 +7,7 @@ struct ReceiverView: View {
         ScrollView {
             VStack(spacing: 16) {
                 statusCard
+                audioPreferenceCard
                 networkInfoCard
                 clientsAndStatsCard
                 logCard
@@ -32,9 +33,36 @@ struct ReceiverView: View {
             }
 
             if manager.isListening {
-                Text("Screen wake-lock active • Ready for H.264 stream on \(MirrorProtocol.bonjourServiceType)")
+                Text("Screen wake-lock active • Auto-reconnect enabled on \(MirrorProtocol.bonjourServiceType)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+        }
+        .padding()
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var audioPreferenceCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $manager.isAudioEnabled) {
+                HStack(spacing: 10) {
+                    Image(systemName: manager.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        .font(.title3)
+                        .foregroundStyle(manager.isAudioEnabled ? Color.green : Color.secondary)
+                        .frame(width: 28)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("iPhone Audio")
+                            .font(.subheadline.bold())
+                        Text(
+                            manager.isAudioEnabled
+                                ? "ON: Streams lossless stereo iPhone audio (mixes cleanly with iPad music)."
+                                : "OFF: Silent map mode — iPad music (Spotify / Apple Music) plays at 100% untouched quality."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
             }
         }
         .padding()
@@ -153,7 +181,7 @@ struct ReceiverView: View {
     }
 }
 
-/// Pure black full-screen H.264 receiver stage with single-tap translucent HUD.
+/// Pure black full-screen H.264 + optional stereo audio receiver stage with car-ready HUD controls.
 struct FullScreenVideoReceiverView: View {
     @ObservedObject var manager: ReceiverManager
 
@@ -164,7 +192,10 @@ struct FullScreenVideoReceiverView: View {
 
             VideoDecoderView(
                 decoder: manager.videoDecoder,
-                orientation: manager.videoOrientation
+                layerRevision: manager.displayLayerRevision,
+                orientation: manager.videoOrientation,
+                flip180: manager.isFlipped180,
+                isAspectFill: manager.isAspectFill
             )
             .ignoresSafeArea()
             .contentShape(Rectangle())
@@ -176,45 +207,108 @@ struct FullScreenVideoReceiverView: View {
 
             if manager.isHUDVisible {
                 VStack {
-                    HStack(spacing: 12) {
-                        Button {
-                            manager.disconnectActiveVideoStream()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "chevron.left")
-                                Text("Disconnect")
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(Color.red.opacity(0.88), in: Capsule())
-                            .foregroundStyle(.white)
-                        }
-
-                        Spacer()
-
-                        HStack(spacing: 14) {
-                            hudStat(title: "RES", value: manager.videoResolutionText)
-                            hudDivider
-                            hudStat(title: "FPS", value: String(format: "%.0f", manager.videoFPS))
-                            hudDivider
-                            hudStat(title: "BITRATE", value: String(format: "%.2f Mbps", manager.videoBitrateMbps))
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .environment(\.colorScheme, .dark)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
-
+                    topHUDBar
                     Spacer()
+                    bottomCarControlsDock
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
                 .transition(.opacity)
             }
         }
         .statusBarHidden(!manager.isHUDVisible)
         .persistentSystemOverlays(manager.isHUDVisible ? .automatic : .hidden)
+    }
+
+    private var topHUDBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                manager.disconnectActiveVideoStream()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left")
+                    Text("Disconnect")
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .background(Color.red.opacity(0.9), in: Capsule())
+                .foregroundStyle(.white)
+            }
+
+            Spacer()
+
+            HStack(spacing: 14) {
+                hudStat(title: "RES", value: manager.videoResolutionText)
+                hudDivider
+                hudStat(title: "FPS", value: String(format: "%.0f", manager.videoFPS))
+                hudDivider
+                hudStat(title: "BITRATE", value: String(format: "%.2f Mbps", manager.videoBitrateMbps))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+            .background(.ultraThinMaterial, in: Capsule())
+            .environment(\.colorScheme, .dark)
+        }
+    }
+
+    private var bottomCarControlsDock: some View {
+        HStack(spacing: 12) {
+            // 1. iPhone Audio ON / OFF Quick Toggle
+            Button {
+                manager.isAudioEnabled.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: manager.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    Text(manager.isAudioEnabled ? "Audio ON" : "Audio OFF")
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(
+                    manager.isAudioEnabled ? AnyShapeStyle(Color.green.opacity(0.88)) : AnyShapeStyle(Material.ultraThinMaterial),
+                    in: Capsule()
+                )
+                .foregroundStyle(.white)
+            }
+
+            // 2. Manual Flip 180° Fallback Toggle
+            Button {
+                manager.isFlipped180.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text("Flip 180°")
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(
+                    manager.isFlipped180 ? AnyShapeStyle(Color.blue.opacity(0.88)) : AnyShapeStyle(Material.ultraThinMaterial),
+                    in: Capsule()
+                )
+                .foregroundStyle(.white)
+            }
+
+            // 3. Fill / Fit Aspect Ratio Toggle
+            Button {
+                manager.isAspectFill.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: manager.isAspectFill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    Text(manager.isAspectFill ? "Fill" : "Fit")
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(
+                    manager.isAspectFill ? AnyShapeStyle(Color.blue.opacity(0.88)) : AnyShapeStyle(Material.ultraThinMaterial),
+                    in: Capsule()
+                )
+                .foregroundStyle(.white)
+            }
+        }
+        .environment(\.colorScheme, .dark)
     }
 
     private var hudDivider: some View {
